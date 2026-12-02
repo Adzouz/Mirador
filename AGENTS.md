@@ -64,8 +64,8 @@ swift test                  # must stay green; add a test for every rule you add
 - **UI style** follows shadcn/ui (zinc palette, cards with 1px borders, outline / ghost buttons) through the tokens and
   components in `Theme.swift`. Reuse `Card`, `Badge`, `ShadButtonStyle`, `StatusBadge` instead of system styles.
 - **Strapi specifics live in one place each:** repo name (`GitHubSync.repo`), expected-red CI checks
-  (`CIStatus.expectedRed`), bot logins (`GitHubSync.bots`), PR template headings (`TestSteps.headings`), build markers
-  and shared build inputs (`EnvironmentRunner`).
+  (`CIStatus.expectedRed`), bot logins (`GitHubSync.bots`), PR template headings (`TestSteps.headings`), build markers,
+  shared build inputs and the `yarn setup` script Fix runs (`EnvironmentRunner`).
 - Comments: only where the code cannot say it (a non-obvious constraint or a GitHub / Strapi quirk).
 - **Verify before claiming.** Run `swift test`; for UI, install and screenshot (see PROJECT_CONTEXT.md). Say which
   clicks you could not try. Never commit, push or open PRs unless the maintainer asks.

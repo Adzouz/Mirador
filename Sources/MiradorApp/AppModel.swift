@@ -596,7 +596,7 @@ final class AppModel {
     // MARK: Environments
 
     func state(of path: String) -> EnvironmentState {
-        if busyEnvironment == path { return .starting }
+        if busyEnvironment == path || fixing.contains(path) { return .starting }
         return runningStates[path] ?? .stopped
     }
 
@@ -612,6 +612,7 @@ final class AppModel {
             let time = elapsed >= 60 ? "\(elapsed / 60)m \(elapsed % 60)s" : "\(elapsed)s"
             details[env.worktreePath] = "\(EnvironmentRunner.startupPhase(of: env.worktreePath, store: store).label) · \(time)"
         }
+        for path in fixing { details[path] = "Pulling the latest changes…" }
         if details != startDetails { startDetails = details }
     }
     func isMonorepo(_ path: String) -> Bool { settings.isMonorepo(path) }
@@ -704,18 +705,31 @@ final class AppModel {
     /// One start or stop at a time, and no start while the checkout's branch is updating (it restarts after).
     func canStart(_ path: String) -> Bool { busyEnvironment == nil && !updatingBranch.contains(path) }
 
-    /// Updated checkouts waiting for another start or stop to finish before they restart.
-    private var pendingRestarts: [String] = []
+    /// Updated or fixed checkouts waiting for another start or stop to finish before they restart.
+    private var pendingRestarts: [(path: String, setup: Bool)] = []
 
     private func startPendingRestart() {
         guard busyEnvironment == nil else { return }
         while !pendingRestarts.isEmpty {
-            let path = pendingRestarts.removeFirst()
-            if running.contains(where: { $0.worktreePath == path }), canStart(path) { return startEnvironment(path) }
+            let next = pendingRestarts.removeFirst()
+            if running.contains(where: { $0.worktreePath == next.path }), canStart(next.path) {
+                return startEnvironment(next.path, setup: next.setup)
+            }
         }
     }
 
-    func startEnvironment(_ path: String) {
+    /// Starts `path` now, or once the start or stop in progress is done.
+    private func restart(_ path: String, setup: Bool = false) {
+        if canStart(path) { return startEnvironment(path, setup: setup) }
+        if let index = pendingRestarts.firstIndex(where: { $0.path == path }) {
+            pendingRestarts[index].setup = pendingRestarts[index].setup || setup
+        } else {
+            pendingRestarts.append((path, setup))
+        }
+    }
+
+    /// `setup`: `yarn setup` instead of installing / building what changed (Fix).
+    func startEnvironment(_ path: String, setup: Bool = false) {
         guard canStart(path) else { return }
         if !isMonorepo(path) { lastWorktreePath = path }
         busyEnvironment = path
@@ -723,7 +737,7 @@ final class AppModel {
         let store = store
         Task.detached {
             var message: String?
-            do { try EnvironmentRunner.start(worktreePath: path, store: store) } catch { message = error.localizedDescription }
+            do { try EnvironmentRunner.start(worktreePath: path, store: store, setup: setup) } catch { message = error.localizedDescription }
             let error = message
             await MainActor.run {
                 self.busyEnvironment = nil
@@ -735,11 +749,13 @@ final class AppModel {
         }
     }
 
-    /// Also while the checkout's branch updates: a stopped environment is not restarted after the update.
+    /// Also while the checkout's branch updates: a stopped environment is not restarted after the update, nor fixed.
     func stopEnvironment(_ path: String) {
         guard busyEnvironment == nil else { return }
         busyEnvironment = path
-        pendingRestarts.removeAll { $0 == path }
+        pendingRestarts.removeAll { $0.path == path }
+        fixing.remove(path)
+        startDetails[path] = nil
         let store = store
         Task.detached {
             EnvironmentRunner.stop(path: path, store: store)
@@ -771,8 +787,7 @@ final class AppModel {
         guard !updatingBranch.contains(path) else { return }
         updatingBranch.insert(path)
         branchNotes[path] = nil
-        // Only used for a detached checkout, which has no branch to follow.
-        let pr = worktrees.first { $0.path == path }.flatMap { primaryTask(for: $0)?.prNumber ?? $0.prNumberFromName }
+        let pr = prNumber(for: path)
         let login = me
         let store = store
         Task.detached {
@@ -793,11 +808,7 @@ final class AppModel {
             refreshWorktrees()
             if running.contains(where: { $0.worktreePath == path }) {
                 showNote("Updated, restarting", for: path)
-                if canStart(path) {
-                    startEnvironment(path)
-                } else if !pendingRestarts.contains(path) {
-                    pendingRestarts.append(path)
-                }
+                restart(path)
             } else {
                 showNote("Updated", for: path)
             }
@@ -808,6 +819,56 @@ final class AppModel {
         case .failed(let message):
             showNote(message, for: path, isError: true)
         }
+    }
+
+    /// Only used to update a detached checkout, which has no branch to follow.
+    private func prNumber(for path: String) -> Int? {
+        worktrees.first { $0.path == path }.flatMap { primaryTask(for: $0)?.prNumber ?? $0.prNumberFromName }
+    }
+
+    // MARK: Fix
+
+    /// Crashed environments pulling their latest changes before they start again with `yarn setup`.
+    var fixing: Set<String> = []
+
+    /// For an environment that crashed or could not start: pulls the latest changes like Update branch (the monorepo
+    /// too), then starts again after a clean `yarn setup`. Stop cancels it.
+    func fixEnvironment(_ path: String, replacing: BranchUpdate.Divergence? = nil) {
+        guard canStart(path) else { return }
+        fixing.insert(path)
+        updatingBranch.insert(path)
+        branchNotes[path] = nil
+        errorMessage = nil
+        updateStartDetails()
+        let pr = prNumber(for: path)
+        let login = me
+        Task.detached {
+            let outcome = BranchUpdate.run(at: path, prNumber: pr, replacing: replacing, login: login)
+            await MainActor.run { self.finishFixPull(path, outcome) }
+        }
+    }
+
+    private func finishFixPull(_ path: String, _ outcome: BranchUpdate.Outcome) {
+        updatingBranch.remove(path)
+        let stopped = fixing.remove(path) == nil
+        startDetails[path] = nil
+        switch outcome {
+        case .diverged(let divergence):
+            guard !stopped else { return }
+            Task { @MainActor in
+                if self.confirmReplace(divergence, at: path) { self.fixEnvironment(path, replacing: divergence) }
+            }
+            return
+        case .updated:
+            refreshWorktrees()
+            showNote("Updated", for: path)
+        case .upToDate:
+            break
+        case .failed(let message):
+            // Nothing pulled (offline, staged changes, a rebase…): the setup still runs on the code at hand.
+            showNote(message, for: path, isError: true)
+        }
+        if !stopped { restart(path, setup: true) }
     }
 
     private func showNote(_ text: String, for path: String, isError: Bool = false) {

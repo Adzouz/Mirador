@@ -26,11 +26,14 @@ public enum EnvironmentRunner {
 
     public enum StartupPhase: String, Sendable {
         case installing, building, starting
+        /// `yarn setup` (Fix): a clean install and full build.
+        case settingUp = "setup"
 
         public var label: String {
             switch self {
             case .installing: "Installing dependencies…"
             case .building: "Building packages…"
+            case .settingUp: "Running yarn setup…"
             case .starting: "Starting Strapi…"
             }
         }
@@ -46,7 +49,7 @@ public enum EnvironmentRunner {
         return .starting
     }
 
-    /// The phase the last start script wrote. Still installing / building while nothing runs: that start was stopped or
+    /// The phase the last start script wrote. Still before `starting` while nothing runs: that start was stopped or
     /// failed before it finished, and the markers (written by the first package built) cannot be trusted.
     static func recordedPhase(of path: String, store: Store) -> StartupPhase? {
         (try? String(contentsOf: stateURL(for: path, "phase", store: store), encoding: .utf8))
@@ -65,6 +68,11 @@ public enum EnvironmentRunner {
 
         public var install = false
         public var build = Build.none
+        /// Strapi's `yarn setup` instead of install / build (Fix): install, `yarn clean`, full build without the nx cache.
+        public var setup = false
+
+        /// What the start script reports first.
+        var firstPhase: StartupPhase { setup ? .settingUp : install ? .installing : build == .none ? .starting : .building }
     }
 
     /// Root files every package build reads.
@@ -80,7 +88,7 @@ public enum EnvironmentRunner {
         var prep = Preparation(install: !installed, build: built ? .none : .full)
         if let unfinished, unfinished != .starting {
             prep.build = .full
-            if unfinished == .installing { prep.install = true }
+            if unfinished == .installing || unfinished == .settingUp { prep.install = true }
         }
         var changed = uncommitted
         if let lastBuilt, let head, lastBuilt != head {
@@ -167,13 +175,17 @@ public enum EnvironmentRunner {
     /// Install, build, record the build, then `yarn develop`. Each step reports its phase in `phase`.
     static func developCommand(_ prep: Preparation, head: String?, appDirectory: String, phase: String, built: String) -> String {
         var steps: [String] = []
-        if prep.install { steps += ["printf installing >| \(quote(phase))", "yarn install"] }
-        switch prep.build {
-        case .none: break
-        case .full: steps += ["printf building >| \(quote(phase))", "yarn build"]
-        case .projects(let folders):
-            steps += ["printf building >| \(quote(phase))",
-                      "yarn nx run-many --targets build:code,build:types --nx-ignore-cycles --projects \(quote(folders.joined(separator: ",")))"]
+        if prep.setup {
+            steps += ["printf setup >| \(quote(phase))", "yarn setup"]
+        } else {
+            if prep.install { steps += ["printf installing >| \(quote(phase))", "yarn install"] }
+            switch prep.build {
+            case .none: break
+            case .full: steps += ["printf building >| \(quote(phase))", "yarn build"]
+            case .projects(let folders):
+                steps += ["printf building >| \(quote(phase))",
+                          "yarn nx run-many --targets build:code,build:types --nx-ignore-cycles --projects \(quote(folders.joined(separator: ",")))"]
+            }
         }
         if let head { steps.append("printf %s \(quote(head)) >| \(quote(built))") }
         steps += ["printf starting >| \(quote(phase))", "cd \(quote(appDirectory))", "exec yarn develop --watch-admin"]
@@ -210,7 +222,8 @@ public enum EnvironmentRunner {
         }
     }
 
-    public static func start(worktreePath: String, store: Store) throws {
+    /// `setup`: run `yarn setup` instead of installing / building what changed (Fix, after a crash).
+    public static func start(worktreePath: String, store: Store, setup: Bool = false) throws {
         let settings = store.load().settings
         let appDirectory = settings.appDirectory
         let appPath = (worktreePath as NSString).appendingPathComponent(appDirectory)
@@ -222,13 +235,14 @@ public enum EnvironmentRunner {
         stop(slotOf: worktreePath, store: store)
         killPortListeners(port: port)
 
-        let (prep, head) = preparation(for: worktreePath, store: store)
+        let (prep, head) = setup
+            ? (Preparation(setup: true), BranchUpdate.commit("HEAD", in: worktreePath))
+            : preparation(for: worktreePath, store: store)
         let phase = stateURL(for: worktreePath, "phase", store: store)
         let built = stateURL(for: worktreePath, "built", store: store)
         try? FileManager.default.createDirectory(at: phase.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Written before spawning: a phase file left by the previous run must not release `yarn watch` early.
-        let first: StartupPhase = prep.install ? .installing : prep.build == .none ? .starting : .building
-        try? first.rawValue.write(to: phase, atomically: true, encoding: .utf8)
+        try? prep.firstPhase.rawValue.write(to: phase, atomically: true, encoding: .utf8)
 
         let watch = try spawn(
             watchCommand(phase: phase.path),

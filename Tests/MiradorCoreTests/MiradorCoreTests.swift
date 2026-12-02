@@ -876,6 +876,9 @@ private func openPR(_ number: Int, branch: String, author: String = "me") throws
     #expect(EnvironmentRunner.preparation(installed: true, built: true, lastBuilt: "b", head: "b", changes: nil, unfinished: .installing)
         == Prep(install: true, build: .full))
     #expect(EnvironmentRunner.preparation(installed: true, built: true, lastBuilt: "b", head: "b", changes: nil, unfinished: .starting) == Prep())
+    // An interrupted `yarn setup` (Fix) may have cleaned or half-installed anything.
+    #expect(EnvironmentRunner.preparation(installed: true, built: true, lastBuilt: "b", head: "b", changes: nil, unfinished: .settingUp)
+        == Prep(install: true, build: .full))
     // …and what changed since the last build still counts: new dependencies, or no way to tell.
     #expect(EnvironmentRunner.preparation(installed: true, built: true, lastBuilt: "a", head: "b", changes: ["yarn.lock"], unfinished: .building)
         == Prep(install: true, build: .full))
@@ -941,6 +944,26 @@ private func openPR(_ number: Int, branch: String, author: String = "me") throws
     try fakeYarn("echo \"yarn $*\" >> '\(calls.path)'")
     #expect(run(EnvironmentRunner.watchCommand(phase: phase)).status == 0)
     #expect(try String(contentsOfFile: calls.path, encoding: .utf8).hasSuffix("yarn watch\n"))
+
+    // Fix: `yarn setup` replaces install and build, whatever they were, then Strapi starts.
+    try FileManager.default.removeItem(at: calls)
+    try fakeYarn("echo \"$(basename \"$PWD\"): yarn $*\" >> '\(calls.path)'")
+    let setup = EnvironmentRunner.Preparation(install: true, build: .full, setup: true)
+    #expect(setup.firstPhase == .settingUp)
+    let fix = EnvironmentRunner.developCommand(setup, head: "fed789", appDirectory: "examples/getstarted", phase: phase, built: built)
+    #expect(run(fix).status == 0)
+    #expect(try String(contentsOfFile: calls.path, encoding: .utf8) == """
+        it's a checkout: yarn setup
+        getstarted: yarn develop --watch-admin
+
+        """)
+    #expect(try String(contentsOfFile: built, encoding: .utf8) == "fed789")
+    #expect(try String(contentsOfFile: phase, encoding: .utf8) == "starting")
+    // A failed setup never starts Strapi and leaves its phase for the next start to redo.
+    try fakeYarn("exit 1")
+    #expect(run(EnvironmentRunner.developCommand(setup, head: "bad000", appDirectory: "examples/getstarted", phase: phase, built: built)).status != 0)
+    #expect(try String(contentsOfFile: phase, encoding: .utf8) == EnvironmentRunner.StartupPhase.settingUp.rawValue)
+    #expect(try String(contentsOfFile: built, encoding: .utf8) == "fed789")
 }
 
 /// Edits made while the environment was stopped are rebuilt at the next start; older ones were built already.

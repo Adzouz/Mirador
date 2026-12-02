@@ -160,6 +160,12 @@ struct EnvironmentControls: View {
                 Button { model.open(EnvironmentRunner.adminURL(port: model.port(for: path))) } label: { Label("Open admin", systemImage: "arrow.up.right") }
                     .shadButton(.outline)
             }
+            if state == .crashed {
+                Button { model.fixEnvironment(path) } label: { Label("Fix", systemImage: "wrench.and.screwdriver") }
+                    .shadButton(.outline)
+                    .help(fixHelp)
+                    .disabled(!model.canStart(path))
+            }
             if state == .stopped || state == .crashed {
                 Button { model.startEnvironment(path) } label: { Label(state == .crashed ? "Restart" : "Quickstart", systemImage: "play.fill") }
                     .shadButton(.primary)
@@ -173,6 +179,9 @@ struct EnvironmentControls: View {
         }
     }
 }
+
+/// Fix button tooltip, for a crashed environment.
+let fixHelp = "Pulls the latest changes, runs yarn setup (clean install and full build), then starts again."
 
 extension EnvironmentControls {
     var quickstartHelp: String {
@@ -454,6 +463,11 @@ struct EnvironmentQuickRow: View {
                 if model.busyEnvironment == path {
                     ProgressView().controlSize(.small).frame(width: 28, height: 28)
                 } else if state == .stopped || state == .crashed {
+                    if state == .crashed {
+                        Button { model.fixEnvironment(path) } label: { Image(systemName: "wrench.and.screwdriver") }
+                            .help(fixHelp)
+                            .disabled(!model.canStart(path))
+                    }
                     Button { model.startEnvironment(path) } label: { Image(systemName: "play.fill") }
                         .help(model.slotConflict(for: path).map { "Start (stops \(($0.worktreePath as NSString).lastPathComponent))" } ?? "Start")
                         .disabled(!model.canStart(path))
