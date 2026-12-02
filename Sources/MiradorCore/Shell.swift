@@ -5,6 +5,8 @@ public enum Shell {
         public var status: Int32
         public var stdout: String
         public var stderr: String
+        /// Killed when `timeout` ran out.
+        public var timedOut = false
     }
 
     /// PATH a GUI app does not inherit: Volta, Homebrew, ~/.local/bin.
@@ -25,15 +27,16 @@ public enum Shell {
 
     /// Git in `dir`, through /usr/bin/git: shell wrappers some developers use rewrite `git` output.
     @discardableResult
-    public static func git(_ args: [String], in dir: String) -> Result {
-        run("/usr/bin/git", ["-C", dir] + args)
+    public static func git(_ args: [String], in dir: String, timeout: TimeInterval? = nil) -> Result {
+        run("/usr/bin/git", ["-C", dir] + args, timeout: timeout)
     }
 
     /// Runs to completion on the calling thread alone. Callers are often blocked cooperative threads (detached tasks,
     /// tests): waiting on work queued elsewhere (a stderr reader on a global queue, `Process`'s exit handling) deadlocks
     /// once every thread of the pool waits like this.
+    /// `timeout` kills the command and everything it started (its own process group) once it runs out.
     @discardableResult
-    public static func run(_ executable: String, _ args: [String], cwd: String? = nil) -> Result {
+    public static func run(_ executable: String, _ args: [String], cwd: String? = nil, timeout: TimeInterval? = nil) -> Result {
         var out: [Int32] = [-1, -1], err: [Int32] = [-1, -1]
         guard pipe(&out) == 0 else { return Result(status: -1, stdout: "", stderr: String(cString: strerror(errno))) }
         guard pipe(&err) == 0 else {
@@ -50,7 +53,8 @@ public enum Shell {
         posix_spawn_file_actions_adddup2(&actions, err[1], 2)
         if let cwd { posix_spawn_file_actions_addchdir_np(&actions, cwd) }
 
-        let rc = spawn(["/usr/bin/env", executable] + args, environment: userEnvironment, actions: &actions)
+        let rc = spawn(["/usr/bin/env", executable] + args, environment: userEnvironment, actions: &actions,
+                       newProcessGroup: timeout != nil)
         close(out[1])
         close(err[1])
         defer {
@@ -66,8 +70,20 @@ public enum Shell {
         var outData = Data(), errData = Data()
         var fds = [pollfd(fd: out[0], events: Int16(POLLIN), revents: 0), pollfd(fd: err[0], events: Int16(POLLIN), revents: 0)]
         var buffer = [UInt8](repeating: 0, count: 65_536)
+        let deadline = timeout.map { Date().addingTimeInterval($0) }
+        var timedOut = false
         while fds.contains(where: { $0.fd >= 0 }) {
-            if poll(&fds, nfds_t(fds.count), -1) < 0 {
+            var wait: Int32 = -1
+            if let deadline {
+                let left = deadline.timeIntervalSinceNow
+                guard left > 0 else {
+                    kill(-pid, SIGKILL)
+                    timedOut = true
+                    break
+                }
+                wait = Int32(min(left * 1000, 60_000).rounded(.up))
+            }
+            if poll(&fds, nfds_t(fds.count), wait) < 0 {
                 if errno == EINTR { continue }
                 break
             }
@@ -88,7 +104,8 @@ public enum Shell {
             // No exit status (the child was reaped elsewhere) is never success.
             status: reaped != pid ? -1 : signal == 0 ? (status >> 8) & 0xff : 128 + signal,
             stdout: String(decoding: outData, as: UTF8.self),
-            stderr: String(decoding: errData, as: UTF8.self)
+            stderr: String(decoding: errData, as: UTF8.self),
+            timedOut: timedOut
         )
     }
 

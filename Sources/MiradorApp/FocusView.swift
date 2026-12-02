@@ -182,7 +182,7 @@ private struct NextUpCard: View {
                 if let wt = model.worktree(for: task) {
                     let state = model.state(of: wt.path)
                     if state == .stopped || state == .crashed {
-                        Button("Quickstart") { model.startEnvironment(wt.path) }.shadButton(.outline)
+                        Button("Quickstart") { model.startEnvironment(wt.path) }.shadButton(.outline).disabled(!model.canStart(wt.path))
                     }
                 }
                 Spacer(minLength: 0)

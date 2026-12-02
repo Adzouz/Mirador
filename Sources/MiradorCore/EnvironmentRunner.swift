@@ -74,18 +74,22 @@ public enum EnvironmentRunner {
     /// never builds on start, so commits pulled while an environment was stopped would otherwise run on old `dist` folders.
     /// `unfinished`: where the last start stopped before Strapi (stopped, failed, killed by a restart). Its markers come
     /// from the first files written, so that step is redone in full.
+    /// `uncommitted`: files changed in the checkout since the last build, which `yarn watch` was not running to see.
     static func preparation(installed: Bool, built: Bool, lastBuilt: String?, head: String?, changes: [String]?,
-                            unfinished: StartupPhase? = nil) -> Preparation {
+                            uncommitted: [String] = [], unfinished: StartupPhase? = nil) -> Preparation {
         var prep = Preparation(install: !installed, build: built ? .none : .full)
         if let unfinished, unfinished != .starting {
             prep.build = .full
             if unfinished == .installing { prep.install = true }
         }
-        guard let lastBuilt, let head, lastBuilt != head else { return prep }
-        // The last build's commit is gone (rewritten, then pruned): nothing tells what changed.
-        guard let changes else { return Preparation(install: true, build: .full) }
-        if changes.contains(where: isDependencyFile) { prep.install = true }
-        if prep.build == .none { prep.build = buildScope(for: changes) }
+        var changed = uncommitted
+        if let lastBuilt, let head, lastBuilt != head {
+            // The last build's commit is gone (rewritten, then pruned): nothing tells what changed.
+            guard let changes else { return Preparation(install: true, build: .full) }
+            changed += changes
+        }
+        if changed.contains(where: isDependencyFile) { prep.install = true }
+        if prep.build == .none { prep.build = buildScope(for: changed) }
         return prep
     }
 
@@ -112,17 +116,32 @@ public enum EnvironmentRunner {
         let installed = fm.fileExists(atPath: (path as NSString).appendingPathComponent(installedMarker))
         let built = fm.fileExists(atPath: (path as NSString).appendingPathComponent(builtMarker))
         let head = BranchUpdate.commit("HEAD", in: path)
-        let lastBuilt = (try? String(contentsOf: stateURL(for: path, "built", store: store), encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = stateURL(for: path, "built", store: store)
+        let lastBuilt = (try? String(contentsOf: record, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         var changes: [String]?
         if let lastBuilt, let head, lastBuilt != head {
             let diff = Shell.git(["diff", "--name-only", "--no-renames", "-z", lastBuilt, head], in: path)
             if diff.status == 0 { changes = diff.stdout.split(separator: "\0").map(String.init) }
         }
+        let recorded = (try? FileManager.default.attributesOfItem(atPath: record.path))?[.modificationDate] as? Date
+        let uncommitted = recorded.map { uncommittedChanges(in: path, since: $0) } ?? []
         // Called once the slot is stopped: a phase still installing / building belongs to a start that never finished.
         let prep = preparation(installed: installed, built: built, lastBuilt: lastBuilt, head: head, changes: changes,
-                               unfinished: recordedPhase(of: path, store: store))
+                               uncommitted: uncommitted, unfinished: recordedPhase(of: path, store: store))
         return (prep, head)
+    }
+
+    /// Files changed but not committed, edited (or deleted: no date to tell) after `date`.
+    static func uncommittedChanges(in path: String, since date: Date) -> [String] {
+        let status = Shell.git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"], in: path)
+        guard status.status == 0 else { return [] }
+        return status.stdout.split(separator: "\0").compactMap { entry -> String? in
+            guard entry.count > 3 else { return nil }
+            let file = String(entry.dropFirst(3))
+            let full = (path as NSString).appendingPathComponent(file)
+            guard let modified = (try? FileManager.default.attributesOfItem(atPath: full))?[.modificationDate] as? Date else { return file }
+            return modified > date ? file : nil
+        }
     }
 
     /// Records the commit the current build was made from, when Mirador has none yet (started by an older version, or
@@ -239,9 +258,7 @@ public enum EnvironmentRunner {
 
     public static func stop(path: String, store: Store) {
         guard let env = store.load().runningEnvironments.first(where: { $0.worktreePath == path }) else { return }
-        terminate(groups: env.processGroups)
-        // `nx watch` starts a daemon that detaches from our process group.
-        Shell.run("yarn", ["nx", "daemon", "--stop"], cwd: env.worktreePath)
+        terminate(env)
         store.update { $0.runningEnvironments.removeAll { $0.worktreePath == path } }
     }
 
@@ -259,10 +276,17 @@ public enum EnvironmentRunner {
         let data = store.load()
         let gone = Set(data.runningEnvironments.map(\.worktreePath) + data.tasks.compactMap(\.worktreePath)).filter(Worktrees.isGone)
         guard !gone.isEmpty else { return [] }
-        let dropped = store.update { $0.forgetCheckouts(gone.filter(Worktrees.isGone)) }
-        for env in dropped { terminate(groups: env.processGroups.filter { isOurs($0, startedAt: env.startedAt) }) }
-        for path in gone { forgetState(of: path, store: store) }
+        forget(checkouts: gone, store: store, onlyIf: Worktrees.isGone)
         return gone.sorted()
+    }
+
+    /// Forgets checkouts (removed by Cleanup, or outside Mirador): tasks stop pointing at them, their environments leave
+    /// the list and what is left of those is stopped, and their phase / build records go. `onlyIf` is checked again
+    /// inside the store's lock.
+    public static func forget(checkouts paths: Set<String>, store: Store, onlyIf: (String) -> Bool = { _ in true }) {
+        let dropped = store.update { $0.forgetCheckouts(paths.filter(onlyIf)) }
+        for env in dropped { terminate(env) }
+        for path in paths { forgetState(of: path, store: store) }
     }
 
     /// Drops a checkout's phase and build records.
@@ -270,17 +294,28 @@ public enum EnvironmentRunner {
         for kind in ["phase", "built"] { try? FileManager.default.removeItem(at: stateURL(for: path, kind, store: store)) }
     }
 
-    /// Whether `group` is still led by the process started for an environment at `startedAt`. Process ids are reused
-    /// (after a reboot, or a while): a recorded group can belong to someone else by now.
-    static func isOurs(_ group: Int32, startedAt: Date) -> Bool {
+    /// Whether `group` still belongs to `env`. Process ids are reused (after a reboot, or a while): a recorded group can
+    /// belong to someone else by now. Its leader started with the environment, or, the leader gone (Strapi still running
+    /// under it), one of its processes works in the environment's checkout. A group id is never given out again while
+    /// the group has members, and a process keeps its working folder's path after the folder is deleted.
+    static func isOurs(_ group: Int32, of env: RunningEnvironment) -> Bool {
         guard group > 1 else { return false }
+        if let started = leaderStart(of: group) { return abs(started.timeIntervalSince(env.startedAt)) < 30 }
+        let checkout = Worktrees.resolved(env.worktreePath) + "/"
+        return processes(inGroup: group).contains { pid in
+            workingDirectory(of: pid).map { (Worktrees.resolved($0) + "/").hasPrefix(checkout) } ?? false
+        }
+    }
+
+    /// When the process leading `group` started; nil when no process leads it any more.
+    static func leaderStart(of group: Int32) -> Date? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, group]
-        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0, info.kp_eproc.e_pgid == group else { return false }
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0, info.kp_eproc.e_pgid == group,
+              info.kp_proc.p_stat != SZOMB else { return nil }
         let start = info.kp_proc.p_un.__p_starttime
-        let started = Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
-        return abs(started.timeIntervalSince(startedAt)) < 30
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
     }
 
     public static func state(of worktreePath: String, store: Store) -> EnvironmentState {
@@ -310,6 +345,76 @@ public enum EnvironmentRunner {
         case .success(let pid): return pid
         case .failure(let error): throw RunError.spawn(error.message)
         }
+    }
+
+    /// Stops what is left of an environment: its process groups while they are still its own, then the checkout's `nx`
+    /// daemon, which `nx watch` starts in a session of its own (`nx daemon --stop` needs the checkout, which may be gone).
+    static func terminate(_ env: RunningEnvironment) {
+        terminate(groups: env.processGroups.filter { isOurs($0, of: env) })
+        let daemons = nxDaemons(of: env.worktreePath)
+        guard !daemons.isEmpty else { return }
+        for pid in daemons { kill(pid, SIGTERM) }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, daemons.contains(where: { kill($0, 0) == 0 }) { usleep(100_000) }
+        for pid in daemons where kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+    }
+
+    /// `node <checkout>/node_modules/nx/src/daemon/server/start.js`
+    static func nxDaemons(of checkout: String) -> [pid_t] {
+        let script = "/node_modules/nx/src/daemon/server/start.js"
+        let resolved = Worktrees.resolved(checkout)
+        return allProcesses().filter { pid in
+            pid != getpid() && arguments(of: pid).contains { $0.hasSuffix(script) && Worktrees.resolved(String($0.dropLast(script.count))) == resolved }
+        }
+    }
+
+    static func workingDirectory(of pid: pid_t) -> String? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        let path = withUnsafeBytes(of: info.pvi_cdir.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return path.isEmpty ? nil : path
+    }
+
+    /// Processes in a process group, its leader gone or not.
+    static func processes(inGroup group: Int32) -> [pid_t] {
+        listPIDs { proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(group), $0, $1) }
+    }
+
+    static func allProcesses() -> [pid_t] {
+        listPIDs { buffer, size in proc_listallpids(buffer, size) * Int32(MemoryLayout<pid_t>.size) }
+    }
+
+    /// `list(buffer, bufferSize)` returns the bytes it filled.
+    private static func listPIDs(_ list: (UnsafeMutableRawPointer?, Int32) -> Int32) -> [pid_t] {
+        var pids = [pid_t](repeating: 0, count: 4096)
+        let bytes = pids.withUnsafeMutableBytes { list($0.baseAddress, Int32($0.count)) }
+        guard bytes > 0 else { return [] }
+        return pids.prefix(Int(bytes) / MemoryLayout<pid_t>.size).filter { $0 > 0 }
+    }
+
+    /// A process's arguments (`KERN_PROCARGS2`: argc, executable path, then the arguments); empty for processes of other
+    /// users.
+    static func arguments(of pid: pid_t) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return [] }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return [] }
+        let argc = Int(buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+        var i = MemoryLayout<Int32>.size
+        while i < size, buffer[i] != 0 { i += 1 } // executable path
+        while i < size, buffer[i] == 0 { i += 1 } // its padding
+        var arguments: [String] = []
+        var start = i
+        while i < size, arguments.count < argc {
+            if buffer[i] == 0 {
+                arguments.append(String(decoding: buffer[start..<i], as: UTF8.self))
+                start = i + 1
+            }
+            i += 1
+        }
+        return arguments
     }
 
     static func terminate(groups: [Int32]) {

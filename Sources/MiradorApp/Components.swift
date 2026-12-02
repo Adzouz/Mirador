@@ -141,7 +141,6 @@ struct EnvironmentControls: View {
 
     var body: some View {
         let state = model.state(of: path)
-        let busy = model.busyEnvironment != nil || model.updatingBranch.contains(path)
         HStack(spacing: 8) {
             EnvironmentBadge(state: state, detail: state == .starting ? model.startDetails[path] : nil)
             Muted(":\(String(model.port(for: path)))")
@@ -165,11 +164,11 @@ struct EnvironmentControls: View {
                 Button { model.startEnvironment(path) } label: { Label(state == .crashed ? "Restart" : "Quickstart", systemImage: "play.fill") }
                     .shadButton(.primary)
                     .help(quickstartHelp)
-                    .disabled(busy)
+                    .disabled(!model.canStart(path))
             } else {
                 Button { model.stopEnvironment(path) } label: { Label("Stop", systemImage: "stop.fill") }
                     .shadButton(.secondary)
-                    .disabled(busy)
+                    .disabled(model.busyEnvironment != nil)
             }
         }
     }
@@ -444,7 +443,6 @@ struct EnvironmentQuickRow: View {
 
     var body: some View {
         let state = model.state(of: path)
-        let busy = model.busyEnvironment != nil || model.updatingBranch.contains(path)
         HStack(spacing: 8) {
             Circle().fill(state.color).frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 1) {
@@ -458,11 +456,11 @@ struct EnvironmentQuickRow: View {
                 } else if state == .stopped || state == .crashed {
                     Button { model.startEnvironment(path) } label: { Image(systemName: "play.fill") }
                         .help(model.slotConflict(for: path).map { "Start (stops \(($0.worktreePath as NSString).lastPathComponent))" } ?? "Start")
-                        .disabled(busy)
+                        .disabled(!model.canStart(path))
                 } else {
                     Button { model.stopEnvironment(path) } label: { Image(systemName: "stop.fill") }
                         .help("Stop")
-                        .disabled(busy)
+                        .disabled(model.busyEnvironment != nil)
                 }
             }
             .buttonStyle(ShadButtonStyle(variant: .ghost, size: .icon))

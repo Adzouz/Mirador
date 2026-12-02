@@ -59,7 +59,8 @@ swift test                  # must stay green; add a test for every rule you add
   (`lastGitHubStatus`). Manual / agent statuses therefore survive until something new happens on the PR. Read
   [docs/STATUSES.md](docs/STATUSES.md) before touching `GitHubSync.status(...)`.
 - **Processes.** Environments run in their own process group (`posix_spawn` + `POSIX_SPAWN_SETPGROUP`) so the whole
-  yarn / nx / node tree can be stopped. `nx watch` leaves a detached daemon: stopping also runs `yarn nx daemon --stop`.
+  yarn / nx / node tree can be stopped. `nx watch` leaves a detached daemon: stopping also stops it, found by its
+  arguments (`EnvironmentRunner.nxDaemons`).
 - **UI style** follows shadcn/ui (zinc palette, cards with 1px borders, outline / ghost buttons) through the tokens and
   components in `Theme.swift`. Reuse `Card`, `Badge`, `ShadButtonStyle`, `StatusBadge` instead of system styles.
 - **Strapi specifics live in one place each:** repo name (`GitHubSync.repo`), expected-red CI checks
@@ -117,5 +118,9 @@ swift test                  # must stay green; add a test for every rule you add
 - Worker threads block signals and a spawned child keeps that mask: without `POSIX_SPAWN_SETSIGMASK` / `SETSIGDEF`,
   Strapi ignored SIGTERM and every stop waited for SIGKILL. `Shell.spawn` also sets `POSIX_SPAWN_CLOEXEC_DEFAULT` so a
   long-lived tree holds no other thread's pipe open.
-- Recorded process group ids outlive their processes (reboot, time) and get reused by unrelated ones: anything Mirador
-  kills on its own checks the group leader's start time first (`EnvironmentRunner.isOurs`).
+- Recorded process group ids outlive their processes (reboot, time) and get reused by unrelated ones: every stop checks
+  the group first (`EnvironmentRunner.isOurs`): its leader's start time, or, the leader gone, a member working in the
+  checkout. macOS hides other processes' environment variables (`KERN_PROCARGS2` returns only the arguments), so a
+  marker variable cannot identify them; the working folder (`proc_pidinfo`) and the arguments can.
+- `Worktrees.resolved` (Foundation) drops `/private` from `/private/var/…`; the kernel and node report real paths.
+  Compare paths only after passing both through `Worktrees.resolved`.

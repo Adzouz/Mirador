@@ -883,6 +883,13 @@ private func openPR(_ number: Int, branch: String, author: String = "me") throws
         == Prep(install: true, build: .full))
     #expect(EnvironmentRunner.preparation(installed: true, built: true, lastBuilt: "a", head: "b", changes: ["docs/a.md"], unfinished: .building)
         == Prep(install: false, build: .full))
+    // Files edited since the last build without a commit: `yarn watch` was not running to rebuild them.
+    #expect(EnvironmentRunner.preparation(installed: true, built: true, lastBuilt: "b", head: "b", changes: nil,
+                                          uncommitted: ["packages/core/upload/server/src/x.ts"])
+        == Prep(install: false, build: .projects(["packages/core", "packages/core/upload"])))
+    #expect(EnvironmentRunner.preparation(installed: true, built: true, lastBuilt: "a", head: "b", changes: ["packages/core/content-manager/a.ts"],
+                                          uncommitted: ["packages/core/upload/package.json"])
+        == Prep(install: true, build: .projects(["packages/core", "packages/core/content-manager", "packages/core/upload"])))
 }
 
 /// Runs the generated scripts with a fake `yarn` that logs its arguments.
@@ -934,6 +941,41 @@ private func openPR(_ number: Int, branch: String, author: String = "me") throws
     try fakeYarn("echo \"yarn $*\" >> '\(calls.path)'")
     #expect(run(EnvironmentRunner.watchCommand(phase: phase)).status == 0)
     #expect(try String(contentsOfFile: calls.path, encoding: .utf8).hasSuffix("yarn watch\n"))
+}
+
+/// Edits made while the environment was stopped are rebuilt at the next start; older ones were built already.
+@Test func startRebuildsWhatWasEditedSinceTheLastBuild() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirador-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let repo = root.appendingPathComponent("pr-1")
+    let store = Store(directory: root.appendingPathComponent("store"))
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    let git = gitIn(repo)
+    git(["init", "-q", "-b", "main"])
+    try write("node_modules/\ndist/\n", to: repo, ".gitignore")
+    try write("x", to: repo, "packages/core/admin/src/a.ts")
+    try write("x", to: repo, "packages/core/upload/src/a.ts")
+    git(["add", "-A"]); git(["commit", "-qm", "base"])
+    try write("", to: repo, "node_modules/.yarn-state.yml")
+    try write("", to: repo, "packages/core/strapi/dist/cli.js")
+    let head = BranchUpdate.commit("HEAD", in: repo.path)!
+    let dated = { (path: String, age: TimeInterval) in
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-age)],
+                                              ofItemAtPath: repo.appendingPathComponent(path).path)
+    }
+
+    try write("edited before the build", to: repo, "packages/core/admin/src/a.ts")
+    try dated("packages/core/admin/src/a.ts", 120)
+    EnvironmentRunner.recordBuildIfUnknown(of: repo.path, at: head, store: store)
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)],
+                                          ofItemAtPath: EnvironmentRunner.stateURL(for: repo.path, "built", store: store).path)
+    #expect(EnvironmentRunner.preparation(for: repo.path, store: store).0 == .init())
+
+    try write("edited while stopped", to: repo, "packages/core/upload/src/a.ts")
+    try write("new", to: repo, "packages/core/upload/src/b.ts")
+    #expect(Set(EnvironmentRunner.uncommittedChanges(in: repo.path, since: Date().addingTimeInterval(-60)))
+        == ["packages/core/upload/src/a.ts", "packages/core/upload/src/b.ts"])
+    #expect(EnvironmentRunner.preparation(for: repo.path, store: store).0 == .init(build: .projects(["packages/core", "packages/core/upload"])))
 }
 
 @Test func startComparesTheLastRecordedBuildWithHead() throws {
@@ -1127,6 +1169,91 @@ private struct Remote {
     guard case .diverged(let d) = BranchUpdate.run(at: r.work.path) else { Issue.record("expected diverged"); return }
     #expect(d.commits == 2 && d.mine == 1)
     #expect(r.head(r.work) == mine)
+}
+
+/// A commit made on github.com (web editor, applied suggestion) carries the user's noreply address, not `user.email`.
+@Test func updateCountsCommitsMadeOnGitHubAsTheUsers() throws {
+    #expect(BranchUpdate.isUser("12345+me@users.noreply.github.com", email: nil, login: "me"))
+    #expect(BranchUpdate.isUser("me@users.noreply.github.com", email: nil, login: "me"))
+    #expect(!BranchUpdate.isUser("12345+notme@users.noreply.github.com", email: nil, login: "me"))
+    #expect(!BranchUpdate.isUser("other@example.com", email: "me@example.com", login: "me"))
+
+    let r = try Remote()
+    defer { r.cleanUp() }
+    try write("one\ntwo\nfrom the web\n", to: r.other, "a.txt")
+    gitIn(r.other, as: "noreply@github.com")(["commit", "-qa", "--author=Me <12345+Me@users.noreply.github.com>", "-m", "web edit"])
+    gitIn(r.other)(["push", "-q", "origin", "main"])
+    guard case .updated = BranchUpdate.run(at: r.work.path) else { Issue.record("expected updated"); return }
+    gitIn(r.other)(["reset", "-q", "--hard", "HEAD~1"])
+    gitIn(r.other)(["push", "-q", "-f", "origin", "main"])
+    let web = r.head(r.work)
+
+    guard case .diverged(let d) = BranchUpdate.run(at: r.work.path, login: "me") else { Issue.record("expected diverged"); return }
+    #expect(d.commits == 1 && d.mine == 1)
+    #expect(r.head(r.work) == web)
+    // Without the login nothing marks it as the user's: the force-push is followed.
+    guard case .updated = BranchUpdate.run(at: r.work.path) else { Issue.record("expected updated"); return }
+}
+
+/// `reset --keep` resets the index: a staged version that differs from the file would be lost.
+@Test func updateNeverDropsCommitsOverStagedChanges() throws {
+    let r = try Remote()
+    defer { r.cleanUp() }
+    try write("staged\n", to: r.work, "notes.txt")
+    gitIn(r.work)(["add", "notes.txt"])
+    try write("staged, then edited\n", to: r.work, "notes.txt")
+    try write("one\nTWO\n", to: r.other, "a.txt")
+    gitIn(r.other, as: "other@example.com")(["commit", "-qa", "--amend", "-m", "second, reworded"])
+    gitIn(r.other)(["push", "-q", "-f", "origin", "main"])
+    let before = r.head(r.work)
+
+    #expect(BranchUpdate.run(at: r.work.path) == .failed("Commit or unstage your staged changes, then update again."))
+    #expect(r.head(r.work) == before)
+    #expect(gitIn(r.work)(["show", ":notes.txt"]).stdout == "staged\n")
+
+    // A fast-forward keeps the index: staged changes do not block it.
+    gitIn(r.work)(["reset", "-q", "--hard", "origin/main"])
+    try write("staged\n", to: r.work, "notes.txt")
+    gitIn(r.work)(["add", "notes.txt"])
+    try write("one\nTWO\nthree\n", to: r.other, "a.txt")
+    r.commit(r.other, "third")
+    gitIn(r.other)(["push", "-q", "origin", "main"])
+    guard case .updated = BranchUpdate.run(at: r.work.path) else { Issue.record("expected updated"); return }
+    #expect(gitIn(r.work)(["show", ":notes.txt"]).stdout == "staged\n")
+}
+
+/// Any other fetch in the checkout (the user's, another tool's) writes `FETCH_HEAD`: an update neither reads nor
+/// overwrites it, and leaves no ref behind.
+@Test func updateLeavesFetchHeadAlone() throws {
+    let r = try Remote()
+    defer { r.cleanUp() }
+    try write("one\ntwo\nthree\n", to: r.other, "a.txt")
+    r.commit(r.other, "third")
+    gitIn(r.other)(["push", "-q", "origin", "main"])
+    let fetchHead = r.work.appendingPathComponent(".git/FETCH_HEAD")
+    let first = BranchUpdate.commit("HEAD~1", in: r.other.path) ?? ""
+    try "\(first)\t\tbranch 'main' of somewhere\n".write(to: fetchHead, atomically: true, encoding: .utf8)
+
+    guard case .updated(_, let to, _) = BranchUpdate.run(at: r.work.path) else { Issue.record("expected updated"); return }
+    #expect(to == r.head(r.other))
+    #expect(try String(contentsOf: fetchHead, encoding: .utf8).hasPrefix(first))
+    #expect(BranchUpdate.commit(BranchUpdate.fetchedRef, in: r.work.path) == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) func commandsThatOutliveTheirTimeoutAreKilledWithWhatTheyStarted() {
+    let start = Date()
+    // Like `git fetch` and its `git-remote-https` helper: what the command started must not outlive it.
+    let r = Shell.run("/bin/sh", ["-c", "sleep 30 & echo $!; sleep 30"], timeout: 0.5)
+    #expect(Date().timeIntervalSince(start) < 5)
+    #expect(r.timedOut && r.status != 0)
+    let helper = Int32(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    #expect(helper > 0)
+    defer { kill(helper, SIGKILL) }
+    // Killed at once, then reaped by launchd.
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline, kill(helper, 0) == 0 { usleep(50_000) }
+    #expect(kill(helper, 0) != 0)
+    #expect(!Shell.run("/bin/sh", ["-c", "exit 0"], timeout: 5).timedOut)
 }
 
 @Test func updateNeverMovesACheckoutThatChangedDuringTheFetch() throws {
@@ -1429,6 +1556,89 @@ private struct Remote {
     EnvironmentRunner.terminate(groups: [group])
     #expect(Date().timeIntervalSince(start) < 3)
     #expect(!EnvironmentRunner.isAlive(group))
+}
+
+/// The leader of an environment's group can exit while Strapi keeps running under it: what is left still counts as the
+/// environment's own (it works in the checkout), and stopping it also stops the checkout's nx daemon (its own session).
+@Test func whatIsLeftOfAnEnvironmentIsStillItsOwn() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirador-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let log = root.appendingPathComponent("spawn.log")
+    // node passes real paths (/private/var/…), unlike FileManager (/var/…).
+    let real = realpath(root.path, nil)!
+    defer { free(real) }
+    let script = String(cString: real) + "/node_modules/nx/src/daemon/server/start.js"
+    let group = try EnvironmentRunner.spawn("sleep 60 & perl -e 'setpgrp(0, 0); sleep 60' \(EnvironmentRunner.quote(script)) & sleep 0.5",
+                                            cwd: root.path, log: log)
+    var env = RunningEnvironment(worktreePath: root.path, processGroups: [group], port: 1)
+    _ = waitpid(group, nil, 0)
+    let left = EnvironmentRunner.processes(inGroup: group)
+    var daemons = EnvironmentRunner.nxDaemons(of: root.path)
+    defer { for pid in left + daemons { kill(pid, SIGKILL) } }
+    #expect(left.count == 1)
+    #expect(daemons.count == 1)
+    #expect(EnvironmentRunner.leaderStart(of: group) == nil)
+
+    #expect(EnvironmentRunner.isOurs(group, of: env))
+    env.startedAt = env.startedAt.addingTimeInterval(-86_400)
+    #expect(EnvironmentRunner.isOurs(group, of: env))
+    #expect(!EnvironmentRunner.isOurs(group, of: RunningEnvironment(worktreePath: root.appendingPathComponent("other").path,
+                                                                    processGroups: [group], port: 1)))
+
+    EnvironmentRunner.terminate(env)
+    #expect(!EnvironmentRunner.isAlive(group))
+    daemons = EnvironmentRunner.nxDaemons(of: root.path)
+    #expect(daemons.isEmpty)
+}
+
+/// Cleanup refuses running environments, but a stale record still listing processes must not keep them running.
+@Test func forgettingACheckoutStopsWhatIsLeftOfItsEnvironment() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirador-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(directory: root.appendingPathComponent("store"))
+    let path = root.appendingPathComponent("pr-1").path
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    let group = try EnvironmentRunner.spawn("exec sleep 60", cwd: path, log: root.appendingPathComponent("spawn.log"))
+    defer {
+        kill(-group, SIGKILL)
+        _ = waitpid(group, nil, 0)
+    }
+    let env = RunningEnvironment(worktreePath: path, processGroups: [group], port: 1)
+    store.update { data in
+        data.runningEnvironments = [env]
+        var task = TrackedTask(kind: .review, title: "PR", status: .reviewing, source: "github")
+        task.worktreePath = path
+        data.tasks = [task]
+    }
+    EnvironmentRunner.recordBuildIfUnknown(of: path, at: "abc", store: store)
+
+    EnvironmentRunner.forget(checkouts: [path], store: store)
+    #expect(!EnvironmentRunner.isAlive(group))
+    #expect(store.load().runningEnvironments.isEmpty)
+    #expect(store.load().tasks.map(\.worktreePath) == [nil])
+    #expect(!FileManager.default.fileExists(atPath: EnvironmentRunner.stateURL(for: path, "built", store: store).path))
+}
+
+/// A record survives a reboot, and its process group ids get reused: Stop leaves processes that are not its own alone.
+@Test func stoppingNeverKillsAnotherProcessGroup() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("mirador-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = Store(directory: root.appendingPathComponent("store"))
+    let path = root.appendingPathComponent("pr-1").path
+    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    let someoneElse = try EnvironmentRunner.spawn("exec sleep 60", cwd: path, log: root.appendingPathComponent("spawn.log"))
+    defer {
+        kill(-someoneElse, SIGKILL)
+        _ = waitpid(someoneElse, nil, 0)
+    }
+    store.update { data in
+        data.runningEnvironments = [RunningEnvironment(worktreePath: root.appendingPathComponent("gone").path, processGroups: [someoneElse],
+                                                       port: 1, startedAt: Date().addingTimeInterval(-86_400))]
+    }
+    EnvironmentRunner.stop(path: root.appendingPathComponent("gone").path, store: store)
+    #expect(EnvironmentRunner.isAlive(someoneElse))
+    #expect(store.load().runningEnvironments.isEmpty)
 }
 
 @Test func removedPathResolvesAsItDidBefore() throws {

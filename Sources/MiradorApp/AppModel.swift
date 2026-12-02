@@ -500,48 +500,52 @@ final class AppModel {
 
     var creatingWorktree: Set<TrackedTask.ID> = []
 
-    /// Unlink removed worktrees from their tasks.
+    /// Unlinks worktrees Cleanup removed from their tasks, and stops what is left of their environments.
     func forgetWorktrees(_ paths: [String]) {
         guard !paths.isEmpty else { return }
         let removed = Set(paths)
-        store.update { $0.forgetCheckouts(removed) }
-        for path in paths { EnvironmentRunner.forgetState(of: path, store: store) }
         if removed.contains(lastWorktreePath) { lastWorktreePath = "" }
-        reload()
+        worktrees.removeAll { removed.contains($0.path) }
         worktreesGeneration += 1
-        refreshWorktrees()
+        let store = store
+        Task.detached {
+            EnvironmentRunner.forget(checkouts: removed, store: store)
+            await MainActor.run {
+                self.reload()
+                self.refreshWorktrees()
+            }
+        }
     }
 
-    private var forgettingCheckouts = false
+    private var followingCheckouts = false
     /// Modification dates of the worktrees folder and of git's list of worktrees: a change means a worktree was added or
     /// removed outside Mirador.
     private var worktreeFolderDates: [Date?]?
 
     /// Runs with the environment poll, so a worktree added or removed from a terminal or another tool shows within
-    /// seconds instead of at the next sync. File dates and `.git` checks only: no git on the main actor.
+    /// seconds instead of at the next sync. Off the main actor: a checkout on a stalled network share blocks its check.
+    /// Archived tasks are left to the sync.
     private func followCheckouts() {
+        guard !followingCheckouts else { return }
+        followingCheckouts = true
         let folders = [settings.worktreesPath, (settings.repoPath as NSString).appendingPathComponent(".git/worktrees")]
-        let dates = folders.map { (try? FileManager.default.attributesOfItem(atPath: ($0 as NSString).standardizingPath))?[.modificationDate] as? Date }
-        if dates != worktreeFolderDates {
-            if worktreeFolderDates != nil { refreshWorktrees() }
-            worktreeFolderDates = dates
-        }
-
-        guard !forgettingCheckouts else { return }
-        let known = Set(worktrees.map(\.path) + running.map(\.worktreePath) + tasks.compactMap(\.worktreePath))
-        let gone = known.filter(Worktrees.isGone)
-        guard !gone.isEmpty else { return }
-        forgettingCheckouts = true
-        worktrees.removeAll { gone.contains($0.path) }
-        if gone.contains(lastWorktreePath) { lastWorktreePath = "" }
-        worktreesGeneration += 1
+        let known = Set(worktrees.map(\.path) + running.map(\.worktreePath) + tasks.filter { !$0.archived }.compactMap(\.worktreePath))
         let store = store
         Task.detached {
-            EnvironmentRunner.forgetRemovedCheckouts(store: store)
+            let dates = folders.map { (try? FileManager.default.attributesOfItem(atPath: ($0 as NSString).standardizingPath))?[.modificationDate] as? Date }
+            let gone = known.filter(Worktrees.isGone)
+            if !gone.isEmpty { EnvironmentRunner.forgetRemovedCheckouts(store: store) }
             await MainActor.run {
-                self.forgettingCheckouts = false
-                self.reload()
-                self.refreshWorktrees()
+                self.followingCheckouts = false
+                let added = dates != self.worktreeFolderDates && self.worktreeFolderDates != nil
+                self.worktreeFolderDates = dates
+                if !gone.isEmpty {
+                    self.worktrees.removeAll { gone.contains($0.path) }
+                    if gone.contains(self.lastWorktreePath) { self.lastWorktreePath = "" }
+                    self.worktreesGeneration += 1
+                    self.reload()
+                }
+                if added || !gone.isEmpty { self.refreshWorktrees() }
             }
         }
     }
@@ -697,7 +701,22 @@ final class AppModel {
         return choices.first { $0.path == lastWorktreePath } ?? choices.first
     }
 
+    /// One start or stop at a time, and no start while the checkout's branch is updating (it restarts after).
+    func canStart(_ path: String) -> Bool { busyEnvironment == nil && !updatingBranch.contains(path) }
+
+    /// Updated checkouts waiting for another start or stop to finish before they restart.
+    private var pendingRestarts: [String] = []
+
+    private func startPendingRestart() {
+        guard busyEnvironment == nil else { return }
+        while !pendingRestarts.isEmpty {
+            let path = pendingRestarts.removeFirst()
+            if running.contains(where: { $0.worktreePath == path }), canStart(path) { return startEnvironment(path) }
+        }
+    }
+
     func startEnvironment(_ path: String) {
+        guard canStart(path) else { return }
         if !isMonorepo(path) { lastWorktreePath = path }
         busyEnvironment = path
         errorMessage = nil
@@ -711,12 +730,16 @@ final class AppModel {
                 self.errorMessage = error
                 self.reload()
                 self.pollEnvironment()
+                self.startPendingRestart()
             }
         }
     }
 
+    /// Also while the checkout's branch updates: a stopped environment is not restarted after the update.
     func stopEnvironment(_ path: String) {
+        guard busyEnvironment == nil else { return }
         busyEnvironment = path
+        pendingRestarts.removeAll { $0 == path }
         let store = store
         Task.detached {
             EnvironmentRunner.stop(path: path, store: store)
@@ -724,6 +747,7 @@ final class AppModel {
                 self.busyEnvironment = nil
                 self.reload()
                 self.pollEnvironment()
+                self.startPendingRestart()
             }
         }
     }
@@ -749,9 +773,10 @@ final class AppModel {
         branchNotes[path] = nil
         // Only used for a detached checkout, which has no branch to follow.
         let pr = worktrees.first { $0.path == path }.flatMap { primaryTask(for: $0)?.prNumber ?? $0.prNumberFromName }
+        let login = me
         let store = store
         Task.detached {
-            let outcome = BranchUpdate.run(at: path, prNumber: pr, replacing: replacing)
+            let outcome = BranchUpdate.run(at: path, prNumber: pr, replacing: replacing, login: login)
             if case .updated(let from, _, _) = outcome {
                 EnvironmentRunner.recordBuildIfUnknown(of: path, at: from, store: store)
             }
@@ -768,7 +793,11 @@ final class AppModel {
             refreshWorktrees()
             if running.contains(where: { $0.worktreePath == path }) {
                 showNote("Updated, restarting", for: path)
-                startEnvironment(path)
+                if canStart(path) {
+                    startEnvironment(path)
+                } else if !pendingRestarts.contains(path) {
+                    pendingRestarts.append(path)
+                }
             } else {
                 showNote("Updated", for: path)
             }
@@ -797,24 +826,24 @@ final class AppModel {
         let source = divergence.source.label
         let commits = divergence.commits == 1 ? "1 commit" : "\(divergence.commits) commits"
         let alert = NSAlert()
+        let update: NSButton
         if divergence.mine == 0 {
-            alert.messageText = "\(source) was rewritten"
-            alert.informativeText = "\(name) has \(commits) that \(source) no longer has, none of them yours. "
-                + "Update to the new version? Uncommitted changes are kept."
-            alert.addButton(withTitle: "Update")
-            alert.addButton(withTitle: "Cancel")
+            alert.messageText = "Update \(name)?"
+            alert.informativeText = "\(name) has \(commits) that \(source) does not, none of them yours. Updating drops "
+                + "them from the branch. Uncommitted changes are kept."
+            update = alert.addButton(withTitle: "Update")
         } else {
             alert.alertStyle = .warning
             let yours = divergence.mine.map { $0 == divergence.commits ? " They are yours." : " \($0) of them are yours." } ?? ""
             alert.messageText = "Drop local commits from \(name)?"
             alert.informativeText = "\(name) has \(commits) that \(source) does not.\(yours) Updating drops them from the "
-                + "branch (git reflog can still bring them back). Uncommitted changes are kept."
-            let drop = alert.addButton(withTitle: "Drop and update")
-            drop.hasDestructiveAction = true
-            // Return must not drop commits.
-            drop.keyEquivalent = ""
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+                + "branch; git can still recover them for a few weeks. Uncommitted changes are kept."
+            update = alert.addButton(withTitle: "Drop and update")
+            update.hasDestructiveAction = true
         }
+        // Return must not drop commits.
+        update.keyEquivalent = ""
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
         return alert.runModal() == .alertFirstButtonReturn
     }
 

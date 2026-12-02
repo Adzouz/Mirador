@@ -476,7 +476,7 @@ struct TaskMenu: View {
         Button("Link a PR, issue or ticket…") { model.showLink(task.id) }
         if let wt = model.worktree(for: task) {
             Button("Reveal worktree") { model.reveal(wt.path) }
-            Button("Quickstart environment") { model.startEnvironment(wt.path) }
+            Button("Quickstart environment") { model.startEnvironment(wt.path) }.disabled(!model.canStart(wt.path))
         }
         Divider()
         Button(task.archived ? "Unarchive" : "Archive") { model.mutate(task.id) { $0.setArchived(!$0.archived) } }
