@@ -1,7 +1,7 @@
 # Mirador 🔭
 
 <p align="center">
-  <img src="docs/images/app.png" alt="Mirador desktop app: task list, statuses, QA marks and the How to test it? section of a PR" width="78%">
+  <img src="docs/images/app.png" alt="Mirador desktop app: sidebar with Up next and History, task list with statuses and QA marks, and a PR's checks, How to test it? and local environment" width="78%">
   &nbsp;
   <img src="docs/images/menu-bar.png" alt="Mirador menu bar panel: running environments, Quickstart, pings and what needs you" width="19%">
 </p>

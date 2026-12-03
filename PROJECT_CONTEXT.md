@@ -61,7 +61,8 @@ These come from the maintainer's feedback; keep them when adding features.
 - Monorepo `~/Sites/Strapi/strapi`, worktrees `~/Sites/Strapi/wt` (and `strapi-worktrees`), Quickstart app
   `examples/getstarted`. Other users have other paths: always read `AppSettings`, never hard-code.
 - Linear workspace `strapi`, team key `CMS` (branches like `fix/cms-1825-…`).
-- Runs a **local dev build** (`./scripts/install.sh`, no auto-update) and ships with a `vX.Y.Z` tag. Released: v0.1.0.
+- Runs a **local dev build** (`./scripts/install.sh`, no auto-update) and ships with a `vX.Y.Z` tag. Released:
+  v0.1.0, v0.2.0.
 - Shell wrappers (`rtk`) rewrite `git` output on this machine: parse git through `/usr/bin/git`.
 
 ## Runtime facts
@@ -93,15 +94,14 @@ the previous values back afterwards.
 
 ## Current state
 
-- The work since v0.1.0 (focus mode, Up next, auto-archive / History, task links, monorepo-free task environments,
-  Cleanup local-first scan, ping search / mark read) is on branch `feat/v0.2-work`, PR #1, not merged yet.
-- Unverified end to end: an actual Sparkle in-app update (needs a second release).
-- `docs/images/` screenshots predate focus mode, Up next and History.
+- v0.2.0 shipped focus mode, Up next, auto-archive / History, task links, monorepo-free task environments, Cleanup
+  local-first scan and ping search / mark read. Merged since (#2, #4, #5): Update branch, targeted rebuilds, forgetting
+  removed worktrees, Fix on crashed environments.
+- Unverified end to end: an actual Sparkle in-app update (install a release from its DMG, then update to the
+  next one).
 
 ## Ideas not built yet
 
 Only build these when asked.
 
-- Cut v0.2.0 once PR #1 is merged.
-- Refresh README screenshots.
 - Update branch for the monorepo checkout (`BranchUpdate` already works on any checkout; the button is hidden there).
