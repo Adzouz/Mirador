@@ -108,6 +108,13 @@ environment if it runs (after any start or stop in progress; Quickstart waits fo
 start rebuilds what the pull changed. With no record yet, the commit from before the update is recorded as the built
 one, so that start still sees the change.
 
+**Fix** (crashed environments; `AppModel.fixEnvironment`): pulls like Update branch, the monorepo included, then starts
+with Strapi's `yarn setup` (install, `yarn clean`, full build without the nx cache) instead of what changed, in phase
+`setup`. A pull that fails or is refused (offline, staged changes, a rebase) leaves the code as it is and the setup
+still runs, with the reason next to the checkout. Cancel in the update dialog cancels the fix, and so do Stop while
+it pulls and another start in the same slot. A setup stopped before Strapi
+is redone as a full install and build at the next start.
+
 When an environment reaches Running and the super admin option is on, `AdminBootstrap` calls
 `GET /admin/init` and, if there is no admin, `POST /admin/register-admin`.
 
