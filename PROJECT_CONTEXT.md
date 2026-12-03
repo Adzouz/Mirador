@@ -62,7 +62,7 @@ These come from the maintainer's feedback; keep them when adding features.
   `examples/getstarted`. Other users have other paths: always read `AppSettings`, never hard-code.
 - Linear workspace `strapi`, team key `CMS` (branches like `fix/cms-1825-…`).
 - Runs a **local dev build** (`./scripts/install.sh`, no auto-update) and ships with a `vX.Y.Z` tag. Released:
-  v0.1.0, v0.2.0.
+  v0.1.0, v0.2.0, v0.3.0.
 - Shell wrappers (`rtk`) rewrite `git` output on this machine: parse git through `/usr/bin/git`.
 
 ## Runtime facts
@@ -95,8 +95,8 @@ the previous values back afterwards.
 ## Current state
 
 - v0.2.0 shipped focus mode, Up next, auto-archive / History, task links, monorepo-free task environments, Cleanup
-  local-first scan and ping search / mark read. Merged since (#2, #4, #5): Update branch, targeted rebuilds, forgetting
-  removed worktrees, Fix on crashed environments.
+  local-first scan and ping search / mark read. v0.3.0 (#2, #4, #5) added Update branch, targeted rebuilds, forgetting
+  removed worktrees and Fix on crashed environments.
 - Unverified end to end: an actual Sparkle in-app update (install a release from its DMG, then update to the
   next one).
 
