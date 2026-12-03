@@ -225,7 +225,7 @@ struct MenuEnvironmentCard: View {
                         Label("Quickstart", systemImage: "play.fill")
                     }
                     .shadButton(.primary, size: .md)
-                    .disabled(model.busyEnvironment != nil || model.updatingBranch.contains(selected.path))
+                    .disabled(!model.canStart(selected.path))
                 }
                 BranchNoteText(path: selected.path)
                 if let other = model.slotConflict(for: selected.path) {
@@ -310,6 +310,7 @@ struct MenuTaskRow: View {
             if hovering, let wt = model.worktree(for: task), model.state(of: wt.path) == .stopped {
                 Button { model.startEnvironment(wt.path) } label: { Image(systemName: "play.fill") }
                     .buttonStyle(ShadButtonStyle(variant: .outline, size: .icon))
+                    .disabled(!model.canStart(wt.path))
                     .help("Quickstart \(wt.name)")
             }
         }

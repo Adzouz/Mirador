@@ -22,7 +22,8 @@ public enum BranchUpdate {
         public var source: Source
         /// Commits in the checkout that the new version does not have.
         public var commits: Int
-        /// How many of them the local git user wrote or committed; nil when `user.email` is not set.
+        /// How many of them the user wrote or committed (`user.email`, or their GitHub noreply address); nil when
+        /// neither is known.
         public var mine: Int?
         /// The checkout's commit and the fetched one these counts were made from: a confirmation covers only them.
         public var head: String
@@ -37,10 +38,18 @@ public enum BranchUpdate {
         case failed(String)
     }
 
+    /// How long a fetch may take: a stalled network must not leave the checkout "updating" forever.
+    static let fetchTimeout: TimeInterval = 180
+    /// Where the fetched version goes: `refs/worktree/` is per checkout, unlike `FETCH_HEAD`, which any other fetch in
+    /// the checkout (the user's, another update) overwrites.
+    static let fetchedRef = "refs/worktree/mirador/update"
+
     /// `replacing`, a divergence the user confirmed, follows the new version over the commits it counted, and only while
     /// both the checkout and the fetched version are still the ones it was made from (otherwise it is evaluated again).
-    /// Uncommitted changes are always kept: git refuses to move rather than overwrite them.
-    public static func run(at path: String, prNumber: Int? = nil, replacing: Divergence? = nil) -> Outcome {
+    /// `login`: the user's GitHub login, whose noreply address marks commits made on GitHub as theirs.
+    /// Uncommitted changes are always kept: git refuses to move rather than overwrite them, and nothing that drops commits
+    /// runs while changes are staged (`reset --keep` resets the index).
+    public static func run(at path: String, prNumber: Int? = nil, replacing: Divergence? = nil, login: String? = nil) -> Outcome {
         if let operation = operationInProgress(at: path) {
             return .failed("A \(operation) is in progress in this checkout. Finish or abort it, then update again.")
         }
@@ -48,14 +57,19 @@ public enum BranchUpdate {
             return .failed("Nothing to update from: no remote branch or PR for this checkout.")
         }
         guard let head = commit("HEAD", in: path) else { return .failed("Could not read the current commit.") }
-        let fetch = Shell.git(["fetch", "--quiet", source.remote, source.ref], in: path)
-        guard fetch.status == 0 else { return .failed(fetchError(fetch.stderr, source: source)) }
-        guard let latest = commit("FETCH_HEAD", in: path) else { return .failed("Could not read the fetched commit.") }
+        let fetch = Shell.git(["fetch", "--quiet", "--no-write-fetch-head", source.remote, "+\(source.ref):\(fetchedRef)"],
+                              in: path, timeout: fetchTimeout)
+        defer { Shell.git(["update-ref", "-d", fetchedRef], in: path) }
+        guard fetch.status == 0 else { return .failed(fetchError(fetch, source: source)) }
+        guard let latest = commit(fetchedRef, in: path) else { return .failed("Could not read the fetched commit.") }
 
         if latest == head { return .upToDate(source) }
         let range = "\(latest)..\(head)"
-        let diverged = {
-            Outcome.diverged(Divergence(source: source, commits: count(range, in: path), mine: mine(range, in: path), head: head, latest: latest))
+        let staged = Outcome.failed("Commit or unstage your staged changes, then update again.")
+        let diverged = { () -> Outcome in
+            if hasStagedChanges(in: path) { return staged }
+            return .diverged(Divergence(source: source, commits: count(range, in: path), mine: mine(range, in: path, login: login),
+                                        head: head, latest: latest))
         }
         // The last commit of HEAD that was on the remote branch, per its reflog (`git pull --rebase`'s fork point).
         let lastOnRemote = source.trackingRef.flatMap { output(["merge-base", "--fork-point", $0, head], in: path) }
@@ -66,8 +80,8 @@ public enum BranchUpdate {
             move = ["reset", "--keep", latest]
         } else if lastOnRemote == head {
             // Every commit here was on the remote, which rewrote or dropped some. A pushed commit of the user's is in
-            // that reflog too: never drop it unasked (nor anything when `user.email` is unknown).
-            guard mine(range, in: path) == 0 else { return diverged() }
+            // that reflog too: never drop it unasked (nor anything when the user is unknown).
+            guard mine(range, in: path, login: login) == 0 else { return diverged() }
             move = ["reset", "--keep", latest]
         } else if isAncestor(latest, of: head, in: path), let lastOnRemote, isAncestor(lastOnRemote, of: latest, in: path) {
             // Only commits that were never pushed: nothing to pull. Without a remote-tracking ref (a detached PR or a
@@ -80,6 +94,7 @@ public enum BranchUpdate {
         guard commit("HEAD", in: path) == head else {
             return .failed("The checkout changed during the update. Update again.")
         }
+        if move.first == "reset", hasStagedChanges(in: path) { return staged }
         let moved = Shell.git(move, in: path)
         return moved.status == 0 ? .updated(from: head, to: latest, source) : .failed(moveError(moved.stderr))
     }
@@ -169,12 +184,29 @@ public enum BranchUpdate {
         output(["rev-list", "--count", range], in: path).flatMap { Int($0) } ?? 0
     }
 
-    /// Commits the local git user wrote or committed: a suggestion applied on GitHub is committed by GitHub, a rebased
-    /// commit by whoever rebased it.
-    static func mine(_ range: String, in path: String) -> Int? {
-        guard let email = output(["config", "--get", "user.email"], in: path)?.lowercased() else { return nil }
+    /// Commits the user wrote or committed: a suggestion applied on GitHub is committed by GitHub, a rebased commit by
+    /// whoever rebased it. The user is `user.email`, or their GitHub noreply address (commits made on github.com).
+    static func mine(_ range: String, in path: String, login: String?) -> Int? {
+        let email = output(["config", "--get", "user.email"], in: path)?.lowercased()
+        let login = login?.lowercased()
+        guard email != nil || login != nil else { return nil }
         return Shell.git(["log", "--format=%ae %ce", range], in: path).stdout
-            .split(separator: "\n").filter { $0.lowercased().split(separator: " ").contains { $0 == email } }.count
+            .split(separator: "\n").filter { line in
+                line.lowercased().split(separator: " ").contains { isUser(String($0), email: email, login: login) }
+            }.count
+    }
+
+    /// `login@users.noreply.github.com`, or `<id>+login@users.noreply.github.com` for accounts made since 2017.
+    static func isUser(_ address: String, email: String?, login: String?) -> Bool {
+        if address == email { return true }
+        guard let login else { return false }
+        let noreply = "\(login)@users.noreply.github.com"
+        return address == noreply || address.hasSuffix("+" + noreply)
+    }
+
+    /// A staged version `reset --keep` would lose.
+    static func hasStagedChanges(in path: String) -> Bool {
+        Shell.git(["diff", "--cached", "--quiet"], in: path).status == 1
     }
 
     static func output(_ args: [String], in path: String) -> String? {
@@ -185,9 +217,10 @@ public enum BranchUpdate {
 
     // MARK: Errors
 
-    static func fetchError(_ stderr: String, source: Source) -> String {
-        if stderr.contains("couldn't find remote ref") { return "\(source.label) is not on the remote." }
-        return "Could not fetch \(source.label): \(firstLine(of: stderr))"
+    static func fetchError(_ fetch: Shell.Result, source: Source) -> String {
+        if fetch.timedOut { return "Could not fetch \(source.label): no answer from the remote. Check your connection, then update again." }
+        if fetch.stderr.contains("couldn't find remote ref") { return "\(source.label) is not on the remote." }
+        return "Could not fetch \(source.label): \(firstLine(of: fetch.stderr))"
     }
 
     /// Git refusing to overwrite local changes, in plain words.
