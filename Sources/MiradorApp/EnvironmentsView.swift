@@ -36,7 +36,11 @@ struct EnvironmentsView: View {
                         HStack {
                             WorktreeActions(path: wt.path)
                             Spacer()
-                            if !model.isMonorepo(wt.path) { UpdateBranchButton(path: wt.path) }
+                            if model.isMonorepo(wt.path) {
+                                BranchNoteText(path: wt.path).lineLimit(2).frame(maxWidth: 240, alignment: .trailing)
+                            } else {
+                                UpdateBranchButton(path: wt.path)
+                            }
                             Button { model.copy(wt.path) } label: { Image(systemName: "doc.on.doc") }
                                 .buttonStyle(ShadButtonStyle(variant: .ghost, size: .icon))
                                 .help("Copy path")

@@ -732,6 +732,13 @@ final class AppModel {
     func startEnvironment(_ path: String, setup: Bool = false) {
         guard canStart(path) else { return }
         if !isMonorepo(path) { lastWorktreePath = path }
+        // The start stops whatever else runs in the slot: a fix pulling there must not start again afterwards.
+        let slot = isMonorepo(path)
+        for other in fixing where other != path && isMonorepo(other) == slot {
+            fixing.remove(other)
+            startDetails[other] = nil
+        }
+        pendingRestarts.removeAll { $0.path != path && isMonorepo($0.path) == slot }
         busyEnvironment = path
         errorMessage = nil
         let store = store
