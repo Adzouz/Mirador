@@ -35,4 +35,9 @@ public extension StoreData {
     var openIssueNumbers: [Int] {
         tasks.filter { !$0.archived && !$0.status.isFinished }.compactMap(\.issueNumber)
     }
+
+    /// Linear tickets of tasks still in the lists. Archived tasks are left out: History only grows.
+    var openLinearKeys: [String] {
+        tasks.filter { !$0.archived }.compactMap(\.linearKey)
+    }
 }

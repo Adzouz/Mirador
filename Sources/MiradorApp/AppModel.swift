@@ -416,7 +416,8 @@ final class AppModel {
                     return LinearAPI.apply(snap, to: &data, worktrees: worktrees)
                 }
                 let assigned = Set(snap.assigned.map(\.identifier))
-                let others = store.load().tasks.compactMap(\.linearKey).filter { !assigned.contains($0) }
+                // Done tickets leave the assigned list: their tasks only learn it here.
+                let others = store.load().openLinearKeys.filter { !assigned.contains($0) }
                 let issues = try LinearAPI.issues(others, key: linearKey)
                 store.update {
                     LinearAPI.refresh(issues, in: &$0)

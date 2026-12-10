@@ -33,7 +33,8 @@ Secrets (Linear key, admin password) are in the Keychain under the service `dev.
    ([STATUSES.md](STATUSES.md)).
 3. `Pings` — review requests (PR entering the requested set), re-review (a reviewed PR going back to "my turn"),
    real mentions (from GitHub notifications + the latest comment), CI failures on my PRs.
-4. `LinearAPI` (if a key is set) — assigned tickets, notifications, and every tracked ticket's state / priority.
+4. `LinearAPI` (if a key is set) — assigned tickets, notifications, and the state / priority of every ticket of a task
+   still in the lists (archived ones are skipped), 50 per request.
 5. `LocalWork` — a branch newly checked out in a worktree becomes an "In progress" task.
 6. `Archive.apply` — archives finished tasks (after the GitHub pass and after the Linear pass).
 

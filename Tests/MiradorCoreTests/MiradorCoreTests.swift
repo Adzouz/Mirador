@@ -686,6 +686,43 @@ private func focusTask(_ kind: TaskKind, _ status: TaskStatus, _ title: String, 
     #expect(Archive.apply(to: &data) == 1)
 }
 
+@Test func doneTicketsOfOpenTasksAreRefreshedHoweverManyAreTracked() throws {
+    var data = StoreData()
+    // A long History must not crowd out the open tasks: archived tickets are not refreshed at all.
+    for n in 1...80 {
+        var old = TrackedTask(kind: .fix, title: "old \(n)", status: .merged, source: "test")
+        old.linearKey = "CMS-1\(n)"
+        old.setArchived(true)
+        data.tasks.append(old)
+    }
+    var open = TrackedTask(kind: .fix, title: "open", status: .waitingForReview, source: "test")
+    open.linearKey = "CMS-2283"
+    open.linearState = "Ready to Review"
+    data.tasks.append(open)
+    data.tasks.append(open)
+    #expect(data.openLinearKeys == ["CMS-2283", "CMS-2283"])
+
+    // Batches drop nothing and repeat nothing.
+    let keys = (1...120).map { "CMS-\($0)" }
+    let batches = LinearAPI.batches(keys + keys)
+    #expect(batches.map(\.count) == [50, 50, 20])
+    #expect(Set(batches.flatMap { $0 }) == Set(keys))
+    #expect(LinearAPI.batches([]).isEmpty)
+
+    // Once the ticket is done, the PR-less task leaves the lists.
+    let json = """
+    {"identifier":"CMS-2283","title":"Docs","url":"https://linear.app/strapi/issue/CMS-2283",
+     "state":{"name":"Done","type":"completed"},"updatedAt":"2026-11-30T13:49:26Z"}
+    """
+    let d = JSONDecoder()
+    d.dateDecodingStrategy = .iso8601
+    let done = try d.decode(LinearIssue.self, from: Data(json.utf8))
+    LinearAPI.refresh([done], in: &data)
+    Archive.apply(to: &data)
+    #expect(data.tasks.suffix(2).allSatisfy { $0.linearState == "Done" && $0.archived })
+    #expect(data.openLinearKeys.isEmpty)
+}
+
 @Test func trackedPRMissingFromSearchesGetsItsEndState() throws {
     var data = StoreData()
     var t = TrackedTask(kind: .review, title: "x", status: .toReview, source: "test")

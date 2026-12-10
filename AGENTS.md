@@ -90,6 +90,9 @@ swift test                  # must stay green; add a test for every rule you add
 - Tasks never resolve to the monorepo checkout (`Worktrees.resolve`): it is shared and switches branches, so a stale
   `worktreePath` pointing at it showed another task's environment. Creating a worktree for a branch the monorepo holds
   uses `gh pr checkout --detach` (PRs) or explains how to free the branch.
+- Linear's assigned query lists only started / unstarted tickets, so a ticket marked Done leaves it: its task learns
+  the new state only from the by-identifier refresh (`LinearAPI.issues`). Never cap that list: a cap once dropped
+  every ticket past the 50th, and those tasks kept their old state for days.
 - The GitHub searches drop a PR once it is closed or the review request is gone, so its task never learned it merged.
   `fetch(tracking:)` looks up open tasks' PRs the searches missed by number and applies only their end state.
 - macOS paths can differ by symlink (`/var` vs `/private/var`): compare resolved paths (`Worktrees.samePath`).
