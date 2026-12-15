@@ -153,7 +153,28 @@ struct SettingsView: View {
                 .disabled(workspace == model.settings.linearWorkspace && teamKeys == model.settings.linearTeamKeys)
             }
             Muted("Ticket links open linear.app/<workspace>. Team keys (comma separated) are found in branch names and titles, e.g. fix/cms-123-….", size: 11)
+            Divider().overlay(Theme.border)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Move the ticket to Done when my PR merges").font(.system(size: 12, weight: .medium))
+                    Muted("For PRs merged after you turn this on, when the task links a ticket. Needs a key with write access.", size: 11)
+                }
+                Spacer()
+                Toggle("", isOn: closeOnMerge).toggleStyle(.switch).labelsHidden()
+            }
         }
+    }
+
+    private var closeOnMerge: Binding<Bool> {
+        Binding(
+            get: { model.settings.closeLinearOnMerge },
+            set: { on in
+                var s = model.settings
+                s.closeLinearOnMerge = on
+                s.closeLinearOnMergeSince = on ? .now : nil
+                model.saveSettings(s)
+            }
+        )
     }
 
     private func save() {

@@ -34,7 +34,10 @@ Secrets (Linear key, admin password) are in the Keychain under the service `dev.
 3. `Pings` — review requests (PR entering the requested set), re-review (a reviewed PR going back to "my turn"),
    real mentions (from GitHub notifications + the latest comment), CI failures on my PRs.
 4. `LinearAPI` (if a key is set) — assigned tickets, notifications, and the state / priority of every ticket of a task
-   still in the lists (archived ones are skipped), 50 per request.
+   still in the lists (archived ones are skipped), 50 per request. Then, if *Move the ticket to Done when my PR merges*
+   is on, `LinearClose.run`: for each of my tasks merged since it was turned on (last 14 days, archived included) whose
+   ticket was not handled for that PR, read the ticket, and move it to the team's first completed status unless another
+   PR attached to it is still open. A network error retries next sync; anything else is noted on the task, not retried.
 5. `LocalWork` — a branch newly checked out in a worktree becomes an "In progress" task.
 6. `Archive.apply` — archives finished tasks (after the GitHub pass and after the Linear pass).
 

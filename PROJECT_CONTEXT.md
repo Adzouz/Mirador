@@ -26,8 +26,9 @@ These come from the maintainer's feedback; keep them when adding features.
   on their own) over new buttons.
 - **The sync owns what GitHub / Linear know; the user and agents own the rest.** Never make the user (or an agent)
   set a status GitHub can derive. See [docs/STATUSES.md](docs/STATUSES.md).
-- **Read-only towards the outside.** The only outward write is the QA label. No comments, reviews, pushes or commits,
-  ever, unless the user clicks for exactly that.
+- **Read-only towards the outside.** The outward writes are the QA label, and moving a merged PR's Linear ticket to
+  Done once the user turns that setting on (off by default). No comments, reviews, pushes or commits, ever, unless the
+  user clicks for exactly that.
 - **Nothing destructive on a computed list.** Cleanup deletes only what the user ticked, re-checking each item.
 - **Native and quiet.** SwiftUI with a shadcn/ui look (zinc palette, 1px-border cards, outline / ghost buttons). Native
   was chosen over Tauri / React. Plain copy: short sentences, no jargon, no counts where they add pressure (focus mode
@@ -45,6 +46,7 @@ These come from the maintainer's feedback; keep them when adding features.
 | **Focus mode** (⇧⌘F): one task, no counts / pings / notifications, *Skip for now* stack | `Focus.pick`, `FocusModeView.swift`, `AppModel` focus state | Current task is sticky; next one takes over when it leaves the user's side. |
 | GitHub sync (statuses, CI, QA labels, test steps) | `GitHubSync.swift` | 3 searches + by-number lookup of tracked PRs. |
 | Linear sync (tickets, priority, mentions) | `Linear.swift` | Optional personal API key in the Keychain. |
+| Close the Linear ticket when my PR merges (opt-in) | `LinearClose.swift`, Linear card in `SettingsView` | Since Dec 2026 Strapi PRs carry no Linear key, so Linear's merge automation no longer links them. Waits while another attached PR is open; one try per PR (`linearClosedForPR`). |
 | Pings (review requests, mentions, re-reviews, red CI, Linear) | `Pings.swift`, PingsView in `MainView.swift` | Search by `#PR`, `@user`, words; mark read; bulk delete. |
 | Links (PR, GitHub issue, Linear ticket per task; merge on conflict; unlink sticks) | `Links.swift`, `AddTaskSheet.swift` (link mode), `TaskDetailView.swift` header | One of each type per task. |
 | **Auto-archive + History** | `Archive.swift` | Merged / closed PRs, PR-less tickets done in Linear, PR-less ticket-less closed issues. Unarchive sticks until the status changes. |

@@ -53,8 +53,9 @@ swift test                  # must stay green; add a test for every rule you add
 - **Run git through `/usr/bin/git`** when parsing output (`Cleanup` does). Shell wrappers some developers use can
   rewrite `git` output. Never delete refs from a computed list: delete only explicitly named items and re-check each
   one right before (see `Cleanup.deleteBranches`).
-- **Outward actions only on an explicit click.** Mirador reads GitHub; the one write is the QA label, when the user
-  changes a QA mark. No commits, pushes, comments or review submissions — keep it that way.
+- **Outward actions only on an explicit click or setting.** Mirador reads GitHub; the writes are the QA label, when
+  the user changes a QA mark, and the Linear ticket moved to Done on merge, only once the user turned that setting on
+  (`LinearClose`). No commits, pushes, comments or review submissions — keep it that way.
 - **Status ownership.** The GitHub sync overrides a task's status only when the status *it derives* changes
   (`lastGitHubStatus`). Manual / agent statuses therefore survive until something new happens on the PR. Read
   [docs/STATUSES.md](docs/STATUSES.md) before touching `GitHubSync.status(...)`.
