@@ -32,7 +32,7 @@ public enum LinearClose {
     }
 
     public enum Decision: Equatable, Sendable {
-        case alreadyClosed
+        case alreadyClosed(String)
         /// Other PRs attached to the ticket are still open.
         case wait(for: [Int])
         case noDoneState
@@ -41,7 +41,7 @@ public enum LinearClose {
 
     public enum Outcome: Equatable, Sendable {
         case moved(String)
-        case alreadyClosed
+        case alreadyClosed(String)
         case failed(String)
     }
 
@@ -60,7 +60,7 @@ public enum LinearClose {
 
     /// Done is the team's first completed status. A PR Mirador does not know as merged or closed keeps it waiting.
     public static func decide(_ ticket: Ticket, pr: Int, tasks: [TrackedTask]) -> Decision {
-        if ["completed", "canceled", "duplicate"].contains(ticket.state.type) { return .alreadyClosed }
+        if ["completed", "canceled", "duplicate"].contains(ticket.state.type) { return .alreadyClosed(ticket.state.name) }
         let others = Set(ticket.attachments.nodes.compactMap { LinkParser.parse($0.url)?.prNumber }).subtracting([pr])
         let open = others.filter { n in !tasks.contains { $0.prNumber == n && $0.status.isFinished } }
         if !open.isEmpty { return .wait(for: open.sorted()) }
@@ -81,8 +81,8 @@ public enum LinearClose {
             data.tasks[i].addNote("Moved \(c.key) to \(state) in Linear: #\(c.prNumber) merged.", at: date)
         case .failed(let reason):
             data.tasks[i].addNote("Could not move \(c.key) to Done in Linear: \(reason)", at: date)
-        case .alreadyClosed:
-            break
+        case .alreadyClosed(let state):
+            data.tasks[i].linearState = state
         }
     }
 
@@ -96,7 +96,7 @@ public enum LinearClose {
     }
 
     /// Network pass: one query per candidate, one update per ticket to move. Returns the lines to notify.
-    /// A network error leaves the candidate for the next sync; any other error is recorded and not retried.
+    /// A temporary error leaves the candidate for the next sync; any other error is recorded and not retried.
     public static func run(store: Store, apiKey: String) -> [String] {
         var lines: [String] = []
         for c in candidates(in: store.load()) {
@@ -106,15 +106,15 @@ public enum LinearClose {
                 switch decide(ticket, pr: c.prNumber, tasks: store.load().tasks) {
                 case .wait:
                     continue
-                case .alreadyClosed:
-                    outcome = .alreadyClosed
+                case .alreadyClosed(let state):
+                    outcome = .alreadyClosed(state)
                 case .noDoneState:
                     outcome = .failed("its team has no completed status.")
                 case .move(let stateID, let stateName):
                     try LinearAPI.move(ticket.id, to: stateID, apiKey: apiKey)
                     outcome = .moved(stateName)
                 }
-            } catch is URLError {
+            } catch where isTemporary(error) {
                 continue
             } catch LinearAPI.LinearError.unauthorized {
                 outcome = .failed("Linear refused it. The API key may be read-only.")
@@ -125,6 +125,16 @@ public enum LinearClose {
             if let line = message(c, outcome) { lines.append(line) }
         }
         return lines
+    }
+
+    /// Network errors, HTTP 429 / 5xx and Linear's rate limit pass; the 14-day window stops the retries.
+    static func isTemporary(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        guard case LinearAPI.LinearError.http(let message) = error else { return false }
+        let lower = message.lowercased()
+        if lower.contains("rate limit") || lower.contains("ratelimit") { return true }
+        guard lower.hasPrefix("http "), let code = Int(lower.dropFirst(5)) else { return false }
+        return code == 429 || code >= 500
     }
 }
 

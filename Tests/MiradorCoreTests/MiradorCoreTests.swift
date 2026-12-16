@@ -1879,9 +1879,9 @@ private func ticket(state: String = "started", prs: [Int] = [29158], urls: [Stri
 @Test func closeOnMergeDecision() throws {
     // The team's first completed status, not the first one listed.
     #expect(LinearClose.decide(try ticket(), pr: 29158, tasks: []) == .move(stateID: "s-done", stateName: "Done"))
-    #expect(LinearClose.decide(try ticket(state: "completed"), pr: 29158, tasks: []) == .alreadyClosed)
-    #expect(LinearClose.decide(try ticket(state: "canceled"), pr: 29158, tasks: []) == .alreadyClosed)
-    #expect(LinearClose.decide(try ticket(state: "duplicate"), pr: 29158, tasks: []) == .alreadyClosed)
+    #expect(LinearClose.decide(try ticket(state: "completed"), pr: 29158, tasks: []) == .alreadyClosed("In Progress"))
+    #expect(LinearClose.decide(try ticket(state: "canceled"), pr: 29158, tasks: []) == .alreadyClosed("In Progress"))
+    #expect(LinearClose.decide(try ticket(state: "duplicate"), pr: 29158, tasks: []) == .alreadyClosed("In Progress"))
     // Links to other repos and to Linear itself do not count as PRs.
     let links = ["https://github.com/strapi/design-system/pull/12", "https://linear.app/strapi/issue/CMS-1"]
     #expect(LinearClose.decide(try ticket(urls: links), pr: 29158, tasks: []) == .move(stateID: "s-done", stateName: "Done"))
@@ -1920,11 +1920,25 @@ private func ticket(state: String = "started", prs: [Int] = [29158], urls: [Stri
     #expect(data.tasks[0].linearClosedForPR == 29158)
     #expect(data.tasks[0].notes.hasSuffix("Could not move CMS-2724 to Done in Linear: Linear refused it."))
 
-    // Closed by hand already: marked, nothing to tell.
-    data.tasks = [task]
-    LinearClose.record(c, .alreadyClosed, in: &data)
+    // Closed by hand already: marked, nothing to tell, but the archived task shows the real state.
+    var stale = task
+    stale.linearState = "In Review"
+    data.tasks = [stale]
+    LinearClose.record(c, .alreadyClosed("Canceled"), in: &data)
     #expect(data.tasks[0].linearClosedForPR == 29158 && data.tasks[0].notes.isEmpty)
-    #expect(LinearClose.message(c, .alreadyClosed) == nil)
+    #expect(data.tasks[0].linearState == "Canceled")
+    #expect(LinearClose.message(c, .alreadyClosed("Canceled")) == nil)
+}
+
+@Test func closeOnMergeRetriesTemporaryErrors() {
+    #expect(LinearClose.isTemporary(URLError(.timedOut)))
+    #expect(LinearClose.isTemporary(LinearAPI.LinearError.http("HTTP 502")))
+    #expect(LinearClose.isTemporary(LinearAPI.LinearError.http("HTTP 429")))
+    #expect(LinearClose.isTemporary(LinearAPI.LinearError.http("Rate limit exceeded")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.http("HTTP 400")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.http("Entity not found")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.http("the update was refused.")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.unauthorized))
 }
 
 @Test func closeOnMergeSettingSurvivesTheStore() throws {
