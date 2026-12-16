@@ -686,6 +686,43 @@ private func focusTask(_ kind: TaskKind, _ status: TaskStatus, _ title: String, 
     #expect(Archive.apply(to: &data) == 1)
 }
 
+@Test func doneTicketsOfOpenTasksAreRefreshedHoweverManyAreTracked() throws {
+    var data = StoreData()
+    // A long History must not crowd out the open tasks: archived tickets are not refreshed at all.
+    for n in 1...80 {
+        var old = TrackedTask(kind: .fix, title: "old \(n)", status: .merged, source: "test")
+        old.linearKey = "CMS-1\(n)"
+        old.setArchived(true)
+        data.tasks.append(old)
+    }
+    var open = TrackedTask(kind: .fix, title: "open", status: .waitingForReview, source: "test")
+    open.linearKey = "CMS-2283"
+    open.linearState = "Ready to Review"
+    data.tasks.append(open)
+    data.tasks.append(open)
+    #expect(data.openLinearKeys == ["CMS-2283", "CMS-2283"])
+
+    // Batches drop nothing and repeat nothing.
+    let keys = (1...120).map { "CMS-\($0)" }
+    let batches = LinearAPI.batches(keys + keys)
+    #expect(batches.map(\.count) == [50, 50, 20])
+    #expect(Set(batches.flatMap { $0 }) == Set(keys))
+    #expect(LinearAPI.batches([]).isEmpty)
+
+    // Once the ticket is done, the PR-less task leaves the lists.
+    let json = """
+    {"identifier":"CMS-2283","title":"Docs","url":"https://linear.app/strapi/issue/CMS-2283",
+     "state":{"name":"Done","type":"completed"},"updatedAt":"2026-11-30T13:49:26Z"}
+    """
+    let d = JSONDecoder()
+    d.dateDecodingStrategy = .iso8601
+    let done = try d.decode(LinearIssue.self, from: Data(json.utf8))
+    LinearAPI.refresh([done], in: &data)
+    Archive.apply(to: &data)
+    #expect(data.tasks.suffix(2).allSatisfy { $0.linearState == "Done" && $0.archived })
+    #expect(data.openLinearKeys.isEmpty)
+}
+
 @Test func trackedPRMissingFromSearchesGetsItsEndState() throws {
     var data = StoreData()
     var t = TrackedTask(kind: .review, title: "x", status: .toReview, source: "test")
@@ -1769,4 +1806,149 @@ private struct Remote {
     let other = Worktrees.checkoutPath("../pr-2", cwd: repo.path)
     #expect(other.hasPrefix("/") && Worktrees.samePath(other, root.appendingPathComponent("pr-2").path))
     #expect(Worktrees.checkoutPath("~/x", cwd: "/") == NSHomeDirectory() + "/x")
+}
+
+// MARK: Close the Linear ticket on merge
+
+private func mergedTask(pr: Int = 29158, key: String? = "CMS-2724", author: String = "me", mergedAt: Date) -> TrackedTask {
+    var t = TrackedTask(kind: .fix, title: "x", status: .waitingForReview, source: "test")
+    t.prNumber = pr
+    t.prAuthor = author
+    t.linearKey = key
+    t.status = .merged
+    t.history.append(StatusChange(status: .merged, at: mergedAt, source: "github"))
+    return t
+}
+
+private func ticket(state: String = "started", prs: [Int] = [29158], urls: [String] = []) throws -> LinearClose.Ticket {
+    let attachments = (prs.map { "https://github.com/strapi/strapi/pull/\($0)" } + urls).map { #"{"url":"\#($0)"}"# }
+    let json = """
+    {"id":"uuid-1","identifier":"CMS-2724","state":{"name":"In Progress","type":"\(state)"},
+     "attachments":{"nodes":[\(attachments.joined(separator: ","))]},
+     "team":{"states":{"nodes":[
+       {"id":"s-review","name":"In Review","type":"started","position":3},
+       {"id":"s-shipped","name":"Shipped","type":"completed","position":6},
+       {"id":"s-done","name":"Done","type":"completed","position":5},
+       {"id":"s-canceled","name":"Canceled","type":"canceled","position":7}]}}}
+    """
+    return try JSONDecoder().decode(LinearClose.Ticket.self, from: Data(json.utf8))
+}
+
+@Test func closeOnMergeCandidates() {
+    let now = Date()
+    var data = StoreData()
+    data.githubLogin = "me"
+    let merged = mergedTask(mergedAt: now.addingTimeInterval(-60))
+    data.tasks = [merged]
+
+    // Off by default: nothing is written to Linear.
+    #expect(LinearClose.candidates(in: data, now: now).isEmpty)
+
+    data.settings.closeLinearOnMerge = true
+    data.settings.closeLinearOnMergeSince = now.addingTimeInterval(-3600)
+    #expect(LinearClose.candidates(in: data, now: now) == [.init(taskID: merged.id, key: "CMS-2724", prNumber: 29158)])
+
+    // Merged before the setting was turned on, or long ago.
+    data.tasks = [mergedTask(mergedAt: now.addingTimeInterval(-7200))]
+    #expect(LinearClose.candidates(in: data, now: now).isEmpty)
+    data.settings.closeLinearOnMergeSince = now.addingTimeInterval(-30 * 86400)
+    data.tasks = [mergedTask(mergedAt: now.addingTimeInterval(-15 * 86400))]
+    #expect(LinearClose.candidates(in: data, now: now).isEmpty)
+
+    // Someone else's PR, no ticket, not merged, or already handled.
+    data.tasks = [mergedTask(author: "someone", mergedAt: now)]
+    #expect(LinearClose.candidates(in: data, now: now).isEmpty)
+    data.tasks = [mergedTask(key: nil, mergedAt: now)]
+    #expect(LinearClose.candidates(in: data, now: now).isEmpty)
+    var closed = mergedTask(mergedAt: now)
+    closed.status = .closed
+    data.tasks = [closed]
+    #expect(LinearClose.candidates(in: data, now: now).isEmpty)
+    var handled = mergedTask(mergedAt: now)
+    handled.linearClosedForPR = 29158
+    data.tasks = [handled]
+    #expect(LinearClose.candidates(in: data, now: now).isEmpty)
+
+    // Archived right after the merge: still closed.
+    var archived = mergedTask(mergedAt: now)
+    archived.setArchived(true)
+    data.tasks = [archived]
+    #expect(LinearClose.candidates(in: data, now: now).count == 1)
+}
+
+@Test func closeOnMergeDecision() throws {
+    // The team's first completed status, not the first one listed.
+    #expect(LinearClose.decide(try ticket(), pr: 29158, tasks: []) == .move(stateID: "s-done", stateName: "Done"))
+    #expect(LinearClose.decide(try ticket(state: "completed"), pr: 29158, tasks: []) == .alreadyClosed("In Progress"))
+    #expect(LinearClose.decide(try ticket(state: "canceled"), pr: 29158, tasks: []) == .alreadyClosed("In Progress"))
+    #expect(LinearClose.decide(try ticket(state: "duplicate"), pr: 29158, tasks: []) == .alreadyClosed("In Progress"))
+    // Links to other repos and to Linear itself do not count as PRs.
+    let links = ["https://github.com/strapi/design-system/pull/12", "https://linear.app/strapi/issue/CMS-1"]
+    #expect(LinearClose.decide(try ticket(urls: links), pr: 29158, tasks: []) == .move(stateID: "s-done", stateName: "Done"))
+
+    // Another PR of the ticket: wait until Mirador knows it is merged or closed.
+    let two = try ticket(prs: [29158, 29200])
+    #expect(LinearClose.decide(two, pr: 29158, tasks: []) == .wait(for: [29200]))
+    var other = TrackedTask(kind: .fix, title: "y", status: .approved, source: "test")
+    other.prNumber = 29200
+    #expect(LinearClose.decide(two, pr: 29158, tasks: [other]) == .wait(for: [29200]))
+    other.status = .merged
+    #expect(LinearClose.decide(two, pr: 29158, tasks: [other]) == .move(stateID: "s-done", stateName: "Done"))
+
+    let json = """
+    {"id":"u","identifier":"CMS-1","state":{"name":"Todo","type":"unstarted"},"attachments":{"nodes":[]},
+     "team":{"states":{"nodes":[{"id":"a","name":"Todo","type":"unstarted","position":1}]}}}
+    """
+    let noDone = try JSONDecoder().decode(LinearClose.Ticket.self, from: Data(json.utf8))
+    #expect(LinearClose.decide(noDone, pr: 1, tasks: []) == .noDoneState)
+}
+
+@Test func closeOnMergeRecordsTheOutcome() {
+    var data = StoreData()
+    let task = mergedTask(mergedAt: .now)
+    data.tasks = [task]
+    let c = LinearClose.Candidate(taskID: task.id, key: "CMS-2724", prNumber: 29158)
+
+    LinearClose.record(c, .moved("Done"), in: &data)
+    #expect(data.tasks[0].linearClosedForPR == 29158)
+    #expect(data.tasks[0].linearState == "Done")
+    #expect(data.tasks[0].notes.hasSuffix("Moved CMS-2724 to Done in Linear: #29158 merged."))
+    #expect(LinearClose.message(c, .moved("Done")) == "CMS-2724 moved to Done · #29158 merged")
+
+    data.tasks = [task]
+    LinearClose.record(c, .failed("Linear refused it."), in: &data)
+    #expect(data.tasks[0].linearClosedForPR == 29158)
+    #expect(data.tasks[0].notes.hasSuffix("Could not move CMS-2724 to Done in Linear: Linear refused it."))
+
+    // Closed by hand already: marked, nothing to tell, but the archived task shows the real state.
+    var stale = task
+    stale.linearState = "In Review"
+    data.tasks = [stale]
+    LinearClose.record(c, .alreadyClosed("Canceled"), in: &data)
+    #expect(data.tasks[0].linearClosedForPR == 29158 && data.tasks[0].notes.isEmpty)
+    #expect(data.tasks[0].linearState == "Canceled")
+    #expect(LinearClose.message(c, .alreadyClosed("Canceled")) == nil)
+}
+
+@Test func closeOnMergeRetriesTemporaryErrors() {
+    #expect(LinearClose.isTemporary(URLError(.timedOut)))
+    #expect(LinearClose.isTemporary(LinearAPI.LinearError.http("HTTP 502")))
+    #expect(LinearClose.isTemporary(LinearAPI.LinearError.http("HTTP 429")))
+    #expect(LinearClose.isTemporary(LinearAPI.LinearError.http("Rate limit exceeded")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.http("HTTP 400")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.http("Entity not found")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.http("the update was refused.")))
+    #expect(!LinearClose.isTemporary(LinearAPI.LinearError.unauthorized))
+}
+
+@Test func closeOnMergeSettingSurvivesTheStore() throws {
+    // Stores written before the setting existed keep it off.
+    let old = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"repoPath":"/r"}"#.utf8))
+    #expect(old.closeLinearOnMerge == false && old.closeLinearOnMergeSince == nil)
+
+    var s = AppSettings()
+    s.closeLinearOnMerge = true
+    s.closeLinearOnMergeSince = Date(timeIntervalSince1970: 1_800_000_000)
+    let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(s))
+    #expect(back.closeLinearOnMerge && back.closeLinearOnMergeSince == s.closeLinearOnMergeSince)
 }

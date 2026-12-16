@@ -40,6 +40,8 @@ and you get one place to answer "what am I working on, what is waiting on me, an
 - **Sync** — GitHub every minute through your `gh` login (reviews, comments, commits, CI checks, `qa-done` /
   `qa-skipped` labels, "How to test it?" from the PR description); Linear optionally (assigned and started tickets,
   priorities, mentions).
+- **Close the ticket on merge** (optional, off by default) — when your PR merges, its task's Linear ticket moves to
+  Done. Strapi PRs carry no ticket key, so Linear cannot do it alone. A ticket with another PR still open waits for it.
 - **Pings** — a notification when someone asks for your review, mentions you, updates a PR you review, when CI turns
   red on your PR, or when your Linear key stops working.
 - **Local testing in one click** — create a git worktree for any PR (forks included), then **Quickstart** runs
@@ -95,6 +97,7 @@ git clone <this repo> mirador && cd mirador
 | Monorepo / worktree ports | `1338` / `1339` | Must differ to run both. |
 | Linear API key | — | Stored in the Keychain. |
 | Linear workspace / team keys | `strapi` / `CMS` | Builds ticket links; keys are found in branch names (`fix/cms-123-…`). |
+| Move the ticket to Done when my PR merges | off | Only PRs merged after you turn it on. The Linear key needs write access. |
 | Local super admin | off | Created on a fresh app's first start; password in the Keychain. |
 
 ## Command line

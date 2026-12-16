@@ -197,13 +197,19 @@ public enum LinearAPI {
         return Snapshot(viewerName: body.viewer.name, assigned: body.viewer.assignedIssues.nodes, notifications: body.notifications.nodes)
     }
 
-    /// Fetches several tickets in one request (aliased fields). Unknown keys are skipped.
+    /// Fetches tickets by identifier, one request (aliased fields) per batch. Unknown keys are skipped.
     public static func issues(_ identifiers: [String], key: String) throws -> [LinearIssue] {
-        let keys = Array(Set(identifiers)).sorted().prefix(50)
-        guard !keys.isEmpty else { return [] }
-        let fields = keys.enumerated().map { i, k in "i\(i): issue(id: \"\(k)\") { \(issueFields) }" }.joined(separator: "\n")
-        let body = try request("query {\n\(fields)\n}", key: key, as: [String: LinearIssue?].self, allowPartial: true)
-        return body.values.compactMap { $0 }
+        try batches(identifiers).flatMap { keys in
+            let fields = keys.enumerated().map { i, k in "i\(i): issue(id: \"\(k)\") { \(issueFields) }" }.joined(separator: "\n")
+            let body = try request("query {\n\(fields)\n}", key: key, as: [String: LinearIssue?].self, allowPartial: true)
+            return body.values.compactMap { $0 }
+        }
+    }
+
+    /// Unique identifiers split into requests of at most `size`: a ticket left out would keep its old state forever.
+    static func batches(_ identifiers: [String], size: Int = 50) -> [[String]] {
+        let keys = Array(Set(identifiers)).sorted()
+        return stride(from: 0, to: keys.count, by: size).map { Array(keys[$0..<min($0 + size, keys.count)]) }
     }
 
     /// Refreshes state, priority and start date of every tracked ticket, not only assigned ones.

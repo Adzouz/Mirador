@@ -177,9 +177,7 @@ case "note":
     guard !text.isEmpty else { fail("usage: mirador note <text>") }
     let task: TrackedTask = store.update { data in
         guard let i = resolve(args.options["ref"], in: data) else { fail("no task found") }
-        let stamp = DateFormatter.localizedString(from: .now, dateStyle: .short, timeStyle: .short)
-        data.tasks[i].notes += (data.tasks[i].notes.isEmpty ? "" : "\n") + "\(stamp) — \(text)"
-        data.tasks[i].updatedAt = .now
+        data.tasks[i].addNote(text)
         return data.tasks[i]
     }
     print(describe(task))

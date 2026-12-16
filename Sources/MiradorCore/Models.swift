@@ -243,6 +243,8 @@ public struct TrackedTask: Codable, Identifiable, Hashable, Sendable {
     public var issueState: String?
     /// Links the user removed (`TaskLink.ref`). The syncs do not attach them again.
     public var unlinked: [String]?
+    /// PR whose merge was already handled for the Linear ticket (`LinearClose`), so it is not tried again.
+    public var linearClosedForPR: Int?
 
     public init(kind: TaskKind, title: String, status: TaskStatus? = nil, source: String) {
         let initial = status ?? kind.flow[0]
@@ -285,6 +287,12 @@ public struct TrackedTask: Codable, Identifiable, Hashable, Sendable {
         if !archived { archivedAt = nil }
         updatedAt = .now
         history.append(StatusChange(status: new, source: source))
+    }
+
+    public mutating func addNote(_ text: String, at date: Date = .now) {
+        let stamp = DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
+        notes += (notes.isEmpty ? "" : "\n") + "\(stamp) — \(text)"
+        updatedAt = .now
     }
 
     public mutating func setArchived(_ value: Bool, at date: Date = .now) {
@@ -415,12 +423,17 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var adminEmail: String = ""
     public var adminFirstname: String = ""
     public var adminLastname: String = ""
+    /// Move the Linear ticket to Done when my PR merges (`LinearClose`). Off by default: it writes to Linear.
+    public var closeLinearOnMerge: Bool = false
+    /// When it was turned on: PRs merged before are left alone.
+    public var closeLinearOnMergeSince: Date?
 
     public init() {}
 
     enum CodingKeys: String, CodingKey {
         case repoPath, worktreesPath, appDirectory, monorepoPort, worktreePort
         case autoCreateAdmin, adminEmail, adminFirstname, adminLastname, linearWorkspace, linearTeamKeys
+        case closeLinearOnMerge, closeLinearOnMergeSince
     }
 
     /// First strapi/strapi clone found in the usual places, so a new install works without setup.
@@ -456,6 +469,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
         adminLastname = try c.decodeIfPresent(String.self, forKey: .adminLastname) ?? d.adminLastname
         linearWorkspace = try c.decodeIfPresent(String.self, forKey: .linearWorkspace) ?? d.linearWorkspace
         linearTeamKeys = try c.decodeIfPresent(String.self, forKey: .linearTeamKeys) ?? d.linearTeamKeys
+        closeLinearOnMerge = try c.decodeIfPresent(Bool.self, forKey: .closeLinearOnMerge) ?? d.closeLinearOnMerge
+        closeLinearOnMergeSince = try c.decodeIfPresent(Date.self, forKey: .closeLinearOnMergeSince)
     }
 
     public func isMonorepo(_ path: String) -> Bool {

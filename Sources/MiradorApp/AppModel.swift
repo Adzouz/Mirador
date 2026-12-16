@@ -408,6 +408,7 @@ final class AppModel {
             var pings: [Ping] = []
             var linearError: String?
             var linearUser: String?
+            var moved: [String] = []
             do {
                 let snap = try LinearAPI.fetch(key: linearKey)
                 linearUser = snap.viewerName
@@ -416,13 +417,15 @@ final class AppModel {
                     return LinearAPI.apply(snap, to: &data, worktrees: worktrees)
                 }
                 let assigned = Set(snap.assigned.map(\.identifier))
-                let others = store.load().tasks.compactMap(\.linearKey).filter { !assigned.contains($0) }
+                // Done tickets leave the assigned list: their tasks only learn it here.
+                let others = store.load().openLinearKeys.filter { !assigned.contains($0) }
                 let issues = try LinearAPI.issues(others, key: linearKey)
                 store.update {
                     LinearAPI.refresh(issues, in: &$0)
                     Archive.apply(to: &$0)
                     $0.linearAuthFailed = false
                 }
+                moved = LinearClose.run(store: store, apiKey: linearKey)
             } catch LinearAPI.LinearError.unauthorized {
                 linearError = LinearAPI.LinearError.unauthorized.localizedDescription
                 pings += store.update { data -> [Ping] in
@@ -439,7 +442,9 @@ final class AppModel {
                 linearError = error.localizedDescription
             }
             if let linearError { SyncLog.write(linearError) }
+            for line in moved { SyncLog.write(line) }
             let newPings = pings
+            let movedLines = moved
             let (lnError, lnUser) = (linearError, linearUser)
             await MainActor.run {
                 self.syncingLinear = false
@@ -454,6 +459,7 @@ final class AppModel {
                 self.linearError = lnError
                 self.updateErrorMessage()
                 self.notify(newPings)
+                if !self.focusMode { for line in movedLines { self.notifyNow(title: "Linear", body: line) } }
                 self.reload()
             }
         }

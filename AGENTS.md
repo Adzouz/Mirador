@@ -53,8 +53,9 @@ swift test                  # must stay green; add a test for every rule you add
 - **Run git through `/usr/bin/git`** when parsing output (`Cleanup` does). Shell wrappers some developers use can
   rewrite `git` output. Never delete refs from a computed list: delete only explicitly named items and re-check each
   one right before (see `Cleanup.deleteBranches`).
-- **Outward actions only on an explicit click.** Mirador reads GitHub; the one write is the QA label, when the user
-  changes a QA mark. No commits, pushes, comments or review submissions — keep it that way.
+- **Outward actions only on an explicit click or setting.** Mirador reads GitHub; the writes are the QA label, when
+  the user changes a QA mark, and the Linear ticket moved to Done on merge, only once the user turned that setting on
+  (`LinearClose`). No commits, pushes, comments or review submissions — keep it that way.
 - **Status ownership.** The GitHub sync overrides a task's status only when the status *it derives* changes
   (`lastGitHubStatus`). Manual / agent statuses therefore survive until something new happens on the PR. Read
   [docs/STATUSES.md](docs/STATUSES.md) before touching `GitHubSync.status(...)`.
@@ -90,6 +91,9 @@ swift test                  # must stay green; add a test for every rule you add
 - Tasks never resolve to the monorepo checkout (`Worktrees.resolve`): it is shared and switches branches, so a stale
   `worktreePath` pointing at it showed another task's environment. Creating a worktree for a branch the monorepo holds
   uses `gh pr checkout --detach` (PRs) or explains how to free the branch.
+- Linear's assigned query lists only started / unstarted tickets, so a ticket marked Done leaves it: its task learns
+  the new state only from the by-identifier refresh (`LinearAPI.issues`). Never cap that list: a cap once dropped
+  every ticket past the 50th, and those tasks kept their old state for days.
 - The GitHub searches drop a PR once it is closed or the review request is gone, so its task never learned it merged.
   `fetch(tracking:)` looks up open tasks' PRs the searches missed by number and applies only their end state.
 - macOS paths can differ by symlink (`/var` vs `/private/var`): compare resolved paths (`Worktrees.samePath`).
